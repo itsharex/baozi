@@ -105,6 +105,13 @@ func (e *node) Tooltip(s string) *node {
 	if s == "" {
 		return e
 	}
+	// A tip that only repeats what the element shows is there to reveal the
+	// text its ellipsis cut: it stays away while the element shows the text
+	// whole, or a row of a list would grow a tip of its own name as the
+	// pointer crosses it.
+	if s == e.text && !e.textCut() {
+		return e
+	}
 	c := e.c
 	t := c.theme
 	fill, text := t.inverse()

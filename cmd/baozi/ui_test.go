@@ -733,6 +733,117 @@ func TestContextMenuIsOpaque(t *testing.T) {
 	dumpPreview(t, tr)
 }
 
+// 结果行的提示气泡（Tooltip）只在名字被省略号截断时才该出现。
+//
+// 这正是用户截图里的"黑条"：名字放得下的时候，鼠标停在行上等 0.6 秒也会弹一个
+// 跟行里一模一样的深色气泡，正好挡在列表中间。
+func TestTooltipOnlyForCutNames(t *testing.T) {
+	a := testApp(t)
+	a.query = "ddd"
+	a.results = []search.Result{{
+		Path: `D://go//test//b`, Name: "ddd2597591e02dd182cd251ffd212b5d",
+		Kind: search.KindDir, Hint: `D://go//test`,
+	}}
+	a.chosen = 0
+	stubAllIcons(a)
+	tr := ui.NewTester(a.view, panelWidth, panelHeight)
+	tr.Frame()
+
+	// 指针停在名字上（不要停在左边的图标上：气泡挂在文字上），等过 0.6 秒的悬停延迟。
+	hover := func(rect ui.Rect) {
+		t.Helper()
+		tr.Move(rect.X+140, rect.Y+rect.H/2)
+		tr.Frame()
+		tr.Advance(900 * time.Millisecond)
+		tr.Frame()
+	}
+	rect, ok := tr.Find("ddd2597591e02dd182cd251ffd212b5d")
+	if !ok {
+		t.Fatal("找不到结果行")
+	}
+	hover(rect)
+	if _, _, run := widestDarkRun(tr); run > 100 {
+		t.Fatalf("名字没被截断也弹了气泡（黑条宽 %d）", run)
+	}
+
+	// 把窗口收窄到名字放不下：这时才该弹。
+	tr.SetSize(300, 460)
+	tr.Frame()
+	if r2, ok := tr.Find("ddd2597591e02dd182cd251ffd212b5d"); ok {
+		rect = r2
+	}
+	hover(rect)
+	dumpPreview(t, tr)
+	if _, _, run := widestDarkRun(tr); run <= 100 {
+		t.Fatalf("名字被省略号截断了却没有气泡（最宽黑条 %d）", run)
+	}
+}
+
+// 提示气泡里的字必须是看得见的：字色默认取 Theme.Background，而面板为了圆角
+// 把它设成了真透明，于是气泡只剩一个空的黑方块。
+func TestTooltipTextIsVisible(t *testing.T) {
+	view := func(c *ui.Context) {
+		th := ui.LightTheme()
+		th.Background = ui.Transparent
+		c.SetTheme(th)
+		c.Root().Background(ui.Transparent)
+		ui.Column(c).Grow(1).Padding(20).Children(func() {
+			ui.Text(c, "把指针停在这儿").Tooltip("这条提示的字不能是透明的")
+		})
+	}
+	tr := ui.NewTester(view, 400, 200)
+	tr.Frame()
+
+	rect, ok := tr.Find("把指针停在这儿")
+	if !ok {
+		t.Fatal("找不到带提示的文字")
+	}
+	tr.Move(rect.X+20, rect.Y+rect.H/2)
+	tr.Frame()
+	tr.Advance(900 * time.Millisecond)
+	tr.Frame()
+
+	y, x, run := widestDarkRun(tr)
+	if run <= 100 {
+		t.Fatalf("提示没有弹出来（最宽黑条 %d）", run)
+	}
+	img := tr.Image()
+	light := 0
+	for yy := y + 2; yy < y+28; yy++ {
+		for xx := x + 4; xx < x+run-4; xx++ {
+			if c := img.RGBAAt(xx, yy); c.R > 150 && c.G > 150 && c.B > 150 {
+				light++
+			}
+		}
+	}
+	if light < 100 {
+		t.Fatalf("提示里的字看不见（浅色像素只有 %d 个）", light)
+	}
+	dumpPreview(t, tr)
+}
+
+// widestDarkRun 找出画面里最宽的一段连续近黑像素，即自绘提示气泡的底。
+// 只认不透明的像素：面板玻璃那一路，空白处是 alpha=0 的透明。
+func widestDarkRun(tr *ui.Tester) (y, x, run int) {
+	img := tr.Image()
+	b := img.Bounds()
+	for yy := b.Min.Y; yy < b.Max.Y; yy++ {
+		r := 0
+		for xx := b.Min.X; xx < b.Max.X; xx++ {
+			c := img.RGBAAt(xx, yy)
+			if c.A > 200 && c.R < 60 && c.G < 60 && c.B < 60 {
+				r++
+				if r > run {
+					run, y, x = r, yy, xx-r+1
+				}
+			} else {
+				r = 0
+			}
+		}
+	}
+	return y, x, run
+}
+
 // 命令类结果没有真实路径，那一项要灰着不能点。
 func TestCommandResultOpenFolderDisabled(t *testing.T) {
 	a := testApp(t)

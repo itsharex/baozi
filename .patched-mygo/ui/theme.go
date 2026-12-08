@@ -115,6 +115,14 @@ func (t *Theme) inverse() (fill, text Color) {
 	if text == Transparent {
 		text = t.Background
 	}
+	if text.A < 255 {
+		// A window that clears itself with a transparent Background, as one
+		// rounding its corners does, would put the tip's text in a color
+		// nothing shows: a dark box with nothing in it. The Surface its
+		// controls fill with stands out on the Text color the tip fills with,
+		// in a dark theme as in a light one.
+		text = t.Surface
+	}
 	return fill, text
 }
 

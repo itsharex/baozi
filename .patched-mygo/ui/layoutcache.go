@@ -426,6 +426,17 @@ func (e *node) textLayout(width float32) *text.Layout {
 	return l
 }
 
+// textCut reports whether the text the element showed in the last frame was
+// cut to fit its box, ending in an ellipsis: its one line is wider than the
+// box it got. A tip that only repeats the text tells what was cut (Tooltip).
+func (e *node) textCut() bool {
+	s := e.st
+	if s == nil || !e.single || e.text == "" || s.w <= 0 {
+		return false
+	}
+	return e.textWidths()[0] > s.w+0.5
+}
+
 // sameParams reports whether a and b lay text out alike, comparing their
 // texts first, which differ most often.
 func sameParams(a, b *text.Params) bool { return a.Text == b.Text && *a == *b }
