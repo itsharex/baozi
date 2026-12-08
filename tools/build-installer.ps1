@@ -92,6 +92,11 @@ Write-Host "==> ISCC：$Isc"
 # [Files] 的 ..\dist、[Languages] 的 ChineseSimplified.isl 才找得到。
 # 编译完在 finally 里删掉。
 $Tmp = Join-Path (Split-Path -Parent $Iss) "baozi-built.iss"
+$CheckOut = Join-Path $env:TEMP "baozi-iss-check"
+# 上一次校验可能因为文件被占用没删掉（见 finally），开头先清一遍。
+if ($Check -and (Test-Path $CheckOut)) {
+    try { Remove-Item $CheckOut -Recurse -Force -ErrorAction Stop } catch { }
+}
 try {
     # 读进来按 UTF-8（PowerShell 5.1 的 Get-Content 不带 -Encoding 会按 ANSI 读）；
     # 写回时带 BOM——Inno Setup 6 对无 BOM 的 UTF-8 同样会按 ANSI 读，
@@ -102,7 +107,14 @@ try {
 
     # 注意不能叫 $Args（PowerShell 保留变量）
     $IscArgs = @()
-    if ($Check) { $IscArgs += "/Qp" }   # 静默：只校验编译，不写输出（CI 用）
+    if ($Check) {
+        # /Qp 只是"安静编译"，ISCC 照样会把安装包写出来；显式指到 TEMP，别让
+        # dist 里凭空多一个 baozi-<版本>-setup.exe，让人以为已经打好包了。
+        # （ISCC 没有"只校验不产出"的选项，所以这份 17MB 临时文件删不干净时
+        # 下次编译会覆盖同一份，不会越积越多。）
+        $IscArgs += "/Qp"
+        $IscArgs += ("/O" + $CheckOut)
+    }
     $IscArgs += $Tmp
 
     Write-Host "==> 编译安装器（$(if ($Check) {'校验模式'} else {"输出到 $Dist"})）"
@@ -123,4 +135,13 @@ try {
     }
 } finally {
     Remove-Item $Tmp -ErrorAction SilentlyContinue
+    if ($Check) {
+        # ISCC 刚退出时安装包句柄还没放（杀软也会顺手扫一遍 17MB 的新 exe），
+        # 直接删会报"正由另一进程使用"。重试几次，删不掉就算了 —— 下次跑
+        # -Check 时开头会先清一遍。
+        for ($i = 0; $i -lt 5; $i++) {
+            try { Remove-Item $CheckOut -Recurse -Force -ErrorAction Stop; break }
+            catch { Start-Sleep -Milliseconds 500 }
+        }
+    }
 }

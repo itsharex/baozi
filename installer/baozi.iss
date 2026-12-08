@@ -10,11 +10,19 @@
 ;                     令牌，全程只弹这一次 UAC。
 ;   taskautostart     开机自启 —— 写 HKCU Run 键（值名 Baozi，命令带
 ;                     --mygo-opened-at-login），和程序内"开机启动"开关
-;                     （mygo SetOpenAtLogin）同一条路，两边状态互通。
-;                     不需要提权。
+;                     （mygo SetOpenAtLogin）同一条路、同一个值名、同一种命令格式，
+;                     两边状态互通。不需要提权。
 ;
 ; 卸载：[UninstallRun] 先跑 `baozi.exe --uninstall`（停服务 + 删数据目录，
-; 继承提权令牌不弹 UAC），[Code] 再摘 Run 键与 StartupApproved 残留。
+; 继承提权令牌不弹 UAC）；Run 值由 [Registry] 的 uninsdeletevalue 摘掉，
+; [Code] 再清 StartupApproved 残留。
+;
+; 为什么自启用 [Registry] 而不是 [Run] + reg.exe：
+;   reg.exe 的 /d 要写一个带引号的值，只能靠 \" 这样的转义绕；转义差一位就写进
+;   一条带反斜杠的坏命令 —— 开机不启动，程序里又判定"没开自启"，两头都不对，
+;   而且装完看不出来。[Registry] 由 Inno 自己做转义和写入，ValueData 里写
+;   """{app}\baozi.exe"" --arg" 展开就是干净结果；顺带还能 uninsdeletevalue 自动
+;   清理，用 Tasks: not taskautostart 在取消勾选时删掉上一次留下的值。
 
 #define MyAppName "Baozi"
 #define MyAppExeName "baozi.exe"
@@ -72,20 +80,41 @@ Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 ; 桌面快捷方式无条件创建（"开机自启"任务只管 Run 键，不该连带决定图标放不放）
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 
+[Registry]
+; 开机自启：值名和命令必须与 mygo 的 SetOpenAtLogin 逐字一致（它比对的是整个
+; 字符串），否则程序里会显示"未开启"，用户再点一次开关就会写出第二个值。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+  ValueType: string; ValueName: "Baozi"; \
+  ValueData: """{app}\{#MyAppExeName}"" --mygo-opened-at-login"; \
+  Tasks: taskautostart; Flags: uninsdeletevalue
+
+; 任务管理器里的"已禁用"状态单独记在 StartupApproved。只写 Run 值不够：
+; 用户以前在那里关过自启的话，这条禁用记录会让新写的 Run 值依然不执行。
+Root: HKCU; \
+  Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; \
+  ValueType: none; ValueName: "Baozi"; Tasks: taskautostart; Flags: deletevalue
+
+; 反过来的情况：这次安装取消了「开机自启」，机器上却还留着上次写的值。
+; 不清掉的话，"没勾却照样自启"比"勾了不自启"更让人困惑。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; \
+  ValueType: none; ValueName: "Baozi"; Tasks: not taskautostart; Flags: deletevalue
+Root: HKCU; \
+  Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; \
+  ValueType: none; ValueName: "Baozi"; Tasks: not taskautostart; Flags: deletevalue
+
 [Run]
 ; 装完立即启动一次（不想启动取消勾选即可）
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; \
   Flags: nowait postinstall skipifsilent
-; 索引服务：提权装服务并立即启动。--install 对"服务已存在"是幂等的。
-; [Run] 条目支持 Tasks 参数：只有勾了对应任务才执行。
+; 索引服务：提权装服务并立即启动。--install 对"服务已存在"是幂等的
+; （更新 binPath 再 Start），所以升级覆盖安装也走这条。
+; 不带 skipifsilent：静默安装时任务默认仍是勾选的，装出来的结果该和交互安装一致。
+; 不带 --data-dir：--install 继承安装器的用户环境，自己算出的数据目录就是当前
+; 用户的 %LOCALAPPDATA%\Baozi，和主程序一致；写死 {localappdata} 反而会在
+; "标准用户输管理员密码提权"时把服务指到另一个账户的目录。
 Filename: "{app}\baozi-index.exe"; \
   Parameters: "--install"; \
-  StatusMsg: "正在安装索引服务…"; Tasks: taskindexservice; Flags: skipifsilent
-; 开机自启：写 HKCU Run 键。值内容带引号（路径可能含空格），reg.exe 的
-; /d 外面还要再包一层引号。
-Filename: "reg.exe"; \
-  Parameters: "add ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v Baozi /t REG_SZ /d ""\""{app}\baozi.exe"" --mygo-opened-at-login"" /f"; \
-  StatusMsg: "正在设置开机启动…"; Tasks: taskautostart; Flags: skipifsilent runhidden
+  StatusMsg: "正在安装索引服务…"; Tasks: taskindexservice; Flags: runhidden
 
 [UninstallRun]
 ; 停索引服务 + 删用户数据目录（%LOCALAPPDATA%\Baozi）。
@@ -95,8 +124,52 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall"; \
   RunOnceId: "BaoziDataCleanup"
 
 [Code]
-// 卸载收尾：摘掉开机自启的 Run 键，清掉任务管理器"启动应用"里的残留状态
-// （StartupApproved，用户在那里面关过自启时会有这条）。
+// 索引服务以 SYSTEM 常驻，运行时锁着 baozi-index.exe。覆盖安装时若不先停下，
+// [Files] 没法替换那个文件，只能把它排进"重启后替换"（版本目录里会留下
+// baozi-index.exe.old），于是服务重启后跑的仍是旧版本 —— 现象就是
+// "服务在跑、索引也在更新，但新逻辑一个都没生效"。
+//
+// 收尾再核对一遍自启值：写失败（权限、被安全软件拦）时当场说一声，而不是
+// 等用户下次开机才发现没启动。
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  RunValue, Want: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    // 不管这次勾没勾服务都要停：文件总得替换，服务锁着就换不掉。
+    // net stop 会等服务真的停下来才返回；服务没装过时返回非 0，忽略即可。
+    Exec(ExpandConstant('{sys}\net.exe'), 'stop BaoziIndex /y', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  if (CurStep = ssPostInstall) and IsTaskSelected('taskindexservice') then
+  begin
+    // --install 的输出被 runhidden 吞掉了，这里补一次"装上了没有"的核对：
+    // 服务注册失败（安全软件拦、SCM 拒绝）时当场提示，而不是让用户以为
+    // 搜索加速已经开了，实际一直在用主程序自己扫描。
+    if (not Exec(ExpandConstant('{sys}\sc.exe'), 'query BaoziIndex', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      MsgBox('索引服务没装上。搜索会退回到主程序自己扫描：功能还在，' +
+        '只是每次开机要重扫一遍。', mbError, MB_OK);
+  end;
+
+  if (CurStep = ssPostInstall) and IsTaskSelected('taskautostart') then
+  begin
+    Want := '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --mygo-opened-at-login';
+    if not RegQueryStringValue(HKCU,
+      'Software\Microsoft\Windows\CurrentVersion\Run', 'Baozi', RunValue) then
+      MsgBox('开机自启没写进注册表，Baozi 不会随登录启动。' + #13#10 +
+        '可以在程序里的「开机启动」开关重试。', mbError, MB_OK)
+    else if CompareText(RunValue, Want) <> 0 then
+      MsgBox('开机自启的值和程序期望的不一致，可能不会生效：' + #13#10 +
+        RunValue, mbInformation, MB_OK);
+  end;
+end;
+
+// 卸载收尾：摘掉任务管理器"启动应用"里的残留状态（StartupApproved）。
+// Run 值本身已由 [Registry] 的 uninsdeletevalue 删除。
 // 用户数据目录已由上面的 --uninstall 删除。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
@@ -105,10 +178,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     // reg.exe delete 对"值不存在"返回非 0，属正常情况，忽略
-    Exec(ExpandConstant('{win}\System32\reg.exe'),
-      'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Baozi /f',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{win}\System32\reg.exe'),
+    Exec(ExpandConstant('{sys}\reg.exe'),
       'delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" /v Baozi /f',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
