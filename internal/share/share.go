@@ -9,7 +9,6 @@ package share
 import (
 	"archive/zip"
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -26,40 +25,35 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"baozi/internal/code"
 )
 
-// 访问码规则：
-//   - 固定 4 位，要能从窗口/二维码手工敲进手机，太长没法输
-//   - 只从"看着不会认错"的字符里取：排掉 0 O o、1 I l i、5 S、2 Z、8 B
-//   - 校验区分大小写（用户要求：大小写算不同的码，别把 aB 和 Ab 当成同一个）
+// 访问码规则：固定 6 位，字符集和跨网的短码是**同一套**（internal/code）——
+// 一个码走两条通道：它是局域网链接的末段，也是跨网的信令房间名。用户在接收页
+// 只输这一串，先探局域网、再走跨网，不需要知道对面用的是哪种方式。
 //
-// 代价要说清楚：4 位 × 26 个有效字符 ≈ 18.8 bit，比原来的 16 字节令牌弱得多，
+// 一律小写：手输会带大写，收拾一下就能对上，不拿大小写判错。
+//
+// 代价要说清楚：6 位 × 32 个字符 = 30 bit，比原来的 16 字节令牌弱得多，
 // 所以配了 maxTokenFails —— 连续输错这么多次就直接停掉共享，避免被在线枚举。
 const (
-	tokenLen      = 4
-	tokenAlphabet = "34679" + "ACDEFGHJKLMNPQRTUVWXY" + "acdefghjkmnpqrtuvwxy"
+	tokenLen = code.Len
+	// CodeLen 导出给界面用：输入框的提示、位数校验都靠它。
+	CodeLen = code.Len
+	// maxTokenFails 是连续输错多少次就熔断。
 	maxTokenFails = 20
 )
 
-// newToken 用 crypto/rand + 拒绝采样生成访问码（拒绝采样是为了避免取模偏差）。
-func newToken() (string, error) {
-	n := len(tokenAlphabet)
-	limit := 256 - 256%n
-	out := make([]byte, tokenLen)
-	var buf [1]byte
-	for i := 0; i < tokenLen; i++ {
-		for {
-			if _, err := rand.Read(buf[:]); err != nil {
-				return "", err
-			}
-			if int(buf[0]) < limit {
-				out[i] = tokenAlphabet[int(buf[0])%n]
-				break
-			}
-		}
-	}
-	return string(out), nil
-}
+// newToken 生成访问码（和跨网短码同一个生成器）。
+func newToken() string { return code.New() }
+
+// NormalizeCode 把手敲进来的东西收拾成规范短码（去空格、转小写、扔掉字符集
+// 以外的字符，最多留 6 位）。界面上"输入框粘了带空格的链接"也靠它救。
+func NormalizeCode(s string) string { return code.Normalize(s) }
+
+// Valid 报告 s 是不是一个已经规范的短码。
+func Valid(s string) bool { return code.Valid(s) }
 
 // Item 是一项被共享的内容。
 type Item struct {
@@ -96,6 +90,12 @@ type Session struct {
 
 	srv *http.Server
 	ln  net.Listener
+
+	// udp 是局域网发现的应答口：接收端向广播地址问「这个短码在谁那儿」，
+	// 持有该码的实例回一句「我这儿，HTTP 端口是 N」。抢不到这个端口（同一台
+	// 机器上已经开着一个 Baozi）就留空——浏览器那条路完全不受影响，只是
+	// 别的 Baozi 没法用短码摸过来。
+	udp *net.UDPConn
 }
 
 // Start 在随机端口上开始共享。bind 是要绑定的网卡 IPv4（空或 "0.0.0.0" 表示所有网卡），
@@ -103,10 +103,6 @@ type Session struct {
 func Start(bind string, ttl time.Duration) (*Session, error) {
 	if ttl <= 0 {
 		ttl = DefaultTTL
-	}
-	tok, err := newToken()
-	if err != nil {
-		return nil, err
 	}
 	host := strings.TrimSpace(bind)
 	if host == "0.0.0.0" || host == "::" {
@@ -117,7 +113,7 @@ func Start(bind string, ttl time.Duration) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{
-		token:    tok,
+		token:    newToken(),
 		port:     ln.Addr().(*net.TCPAddr).Port,
 		bind:     host,
 		deadline: time.Now().Add(ttl),
@@ -130,6 +126,7 @@ func Start(bind string, ttl time.Duration) (*Session, error) {
 	// 到点自己关掉监听：链接立刻失效，不需要用户手动停止。
 	s.timer = time.AfterFunc(ttl, s.closeExpired)
 	go func() { _ = s.srv.Serve(ln) }()
+	s.startDiscovery()
 	return s, nil
 }
 
@@ -139,6 +136,8 @@ func (s *Session) closeExpired() {
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
+	// 发现口也得停：还响着的话，别人输这个码照样能摸到一台已经失效的机器。
+	s.stopDiscovery()
 }
 
 // ExpiresAt 返回链接失效的时刻。
@@ -194,6 +193,7 @@ func (s *Session) Stop() error {
 	if s.timer != nil {
 		s.timer.Stop()
 	}
+	s.stopDiscovery()
 	if s.srv == nil {
 		return nil
 	}
@@ -311,6 +311,13 @@ func (s *Session) handleIndex(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.renderIndex(w)
+	case rest == "api":
+		// 装了 Baozi 的一方用短码接收时先问这个（见 discover.go 的 Pull）。
+		s.handleAPI(w, r)
+	case strings.HasPrefix(rest, "ls/"):
+		s.handleList(w, strings.TrimPrefix(rest, "ls/"))
+	case strings.HasPrefix(rest, "f/"):
+		s.handleFileIn(w, r, strings.TrimPrefix(rest, "f/"))
 	case strings.HasPrefix(rest, "d/"):
 		s.handleDownload(w, r, strings.TrimPrefix(rest, "d/"))
 	default:
@@ -320,20 +327,17 @@ func (s *Session) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Session) checkToken(tok string) bool {
-	// 区分大小写：直接比原始字节。先把长度不同的挡掉（ConstantTimeCompare 长度不等也返回 0，
-	// 但提前返回能少做一次比较），再由 noteFailure 负责熔断计数。
-	if len(tok) != len(s.token) {
+	// 手输会带大写、带空格：先收拾成规范形态再比。短码只有小写，
+	// 不该让"顺手按了 Shift"这种事把人挡在门外。
+	tok = NormalizeCode(tok)
+	if len(tok) != len(s.token) || subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
 		s.noteFailure()
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1 {
-		s.mu.Lock()
-		s.fails = 0
-		s.mu.Unlock()
-		return true
-	}
-	s.noteFailure()
-	return false
+	s.mu.Lock()
+	s.fails = 0
+	s.mu.Unlock()
+	return true
 }
 
 // noteFailure 记录一次输错；超过上限就主动关掉服务（4 位码必须防在线枚举）。

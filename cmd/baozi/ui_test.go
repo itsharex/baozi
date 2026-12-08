@@ -245,6 +245,29 @@ func dumpPreview(t *testing.T, tr *ui.Tester) {
 	t.Logf("预览已写入 %s", p)
 }
 
+// dumpPreviewAs 是 dumpPreview 的带名版本：同一个用例要出好几张图时用，
+// 文件名取 BAOZI_PREVIEW 所在目录 + name。
+func dumpPreviewAs(t *testing.T, tr *ui.Tester, name string) {
+	t.Helper()
+	base := os.Getenv("BAOZI_PREVIEW")
+	if base == "" {
+		return
+	}
+	p := filepath.Join(filepath.Dir(base), name+".png")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatalf("建预览目录: %v", err)
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("建预览文件: %v", err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, tr.Image()); err != nil {
+		t.Fatalf("写预览 PNG: %v", err)
+	}
+	t.Logf("预览已写入 %s", p)
+}
+
 func TestSettingsParseCommands(t *testing.T) {
 	cases := []struct {
 		in   string
@@ -283,31 +306,49 @@ func TestShareViewRenders(t *testing.T) {
 	}
 	sess.Add(src)
 
+	// 已生成链接：短码、链接、二维码、文件清单都在，主操作是「停止分享」。
+	// 短码就是局域网链接的末段，也是跨网的房间名——一个码两条通道都认。
+	// 「添加文件 / 添加文件夹」固定在底栏（滚动区外面），任何窗口高度下都得看得见
+	// ——这两个按钮早先跟着滚动内容走，内容一多就被顶出可视范围，用户以为按钮没了。
 	s := &shareWindow{app: a, session: sess}
 	tester := ui.NewTester(s.view, 760, 680)
 	tester.Frame()
-	// 访问码要单独可见（4 位、手敲用），网卡下拉也要在。
-	// 「添加文件 / 添加文件夹」固定在滚动区外面，任何窗口高度下都得看得见
-	// ——这两个按钮之前在滚动区底部，内容一多就被顶出可视范围，用户以为按钮没了。
-	for _, want := range []string{"文件互传", "demo.txt", "复制链接", "访问码", sess.Token(), "绑定网卡", "添加文件", "添加文件夹", "链接有效期", "到期"} {
+	for _, want := range []string{"文件互传", "发送", "接收", "demo.txt", "复制链接", "短码",
+		sess.Token(), "添加文件", "添加文件夹", "停止分享", "后失效",
+		"装了 Baozi 的一方输这 6 位码直接收"} {
 		if !tester.HasText(want) {
 			t.Fatalf("互传界面缺少 %q", want)
 		}
 	}
-	// 窗口缩到最小高度也要看得到
+	// 网卡和有效期收在「高级」里，默认不占位——它们以前永远压在二维码上面，
+	// 而这两样一个月可能只碰一次。
+	for _, unwanted := range []string{"绑定网卡", "链接有效期"} {
+		if tester.HasText(unwanted) {
+			t.Fatalf("「高级」收起时不该出现 %q", unwanted)
+		}
+	}
+
+	// 窗口缩到最小高度，底栏那几个按钮也要在。
 	small := ui.NewTester(s.view, 640, 520)
 	small.Frame()
-	for _, want := range []string{"添加文件", "添加文件夹", "停止共享"} {
+	for _, want := range []string{"添加文件", "添加文件夹", "停止分享"} {
 		if !small.HasText(want) {
 			t.Fatalf("最小尺寸下缺少 %q", want)
 		}
 	}
 
-	// 还没生成链接时（session 为空）：入口按钮是「生成链接」，且已挑好的文件要能看见。
-	stopped := &shareWindow{app: a, pending: []share.Item{{Path: src, Name: "demo.txt", Size: 4}}}
+	// 还没生成链接时（session 为空）：入口按钮是「生成链接」，已挑好的文件要能看见；
+	// 展开「高级」之后，网卡和有效期就在那儿。
+	stopped := &shareWindow{
+		app:     a,
+		pick:    pickFiles,
+		pending: []share.Item{{Path: src, Name: "demo.txt", Size: 4}},
+		advOpen: true,
+	}
 	st := ui.NewTester(stopped.view, 640, 520)
 	st.Frame()
-	for _, want := range []string{"生成链接", "添加文件", "添加文件夹", "待分享", "demo.txt", "链接有效期"} {
+	for _, want := range []string{"生成链接", "添加文件", "添加文件夹", "发一段文本",
+		"要发的东西", "demo.txt", "链接有效期", "绑定网卡", "怎么发"} {
 		if !st.HasText(want) {
 			t.Fatalf("未共享状态缺少 %q", want)
 		}
@@ -485,10 +526,15 @@ func TestHomeGridArrowMovesByRow(t *testing.T) {
 	stubAllIcons(a)
 	tr := ui.NewTester(a.view, panelWidth, panelHeight)
 	tr.Frame()
+	cols := a.gridCols()
+	// 容量收紧后数据层只带面板放得下的条数（见 homeRecentCap）：默认面板
+	// 720×480 下是 7 条、不足一整两行。按行移动的目标要先夹进数据范围，
+	// 否则 choose() 会把选中卡在末尾、断言落空。
+	down := min(cols, len(a.results)-1)
 	tr.Key(0, ui.KeyDown)
 	tr.Frame()
-	if a.chosen != panelCols {
-		t.Fatalf("Down 之后 chosen=%d，应为 %d", a.chosen, panelCols)
+	if a.chosen != down {
+		t.Fatalf("Down 之后 chosen=%d，应为 %d", a.chosen, down)
 	}
 	tr.Key(0, ui.KeyUp)
 	tr.Frame()
@@ -531,8 +577,11 @@ func TestHomeArrowsWorkWithInputFocus(t *testing.T) {
 	}
 	tr.Key(0, ui.KeyDown)
 	tr.Frame()
-	if a.chosen != 1+panelCols {
-		t.Fatalf("焦点在搜索框时 Down 之后 chosen=%d，应为 %d", a.chosen, 1+panelCols)
+	// 同 TestHomeGridArrowMovesByRow：按行移动的目标夹进数据范围。
+	cols := a.gridCols()
+	want := min(1+cols, len(a.results)-1)
+	if a.chosen != want {
+		t.Fatalf("焦点在搜索框时 Down 之后 chosen=%d，应为 %d", a.chosen, want)
 	}
 }
 
@@ -919,7 +968,7 @@ func TestHoverTargetKeepsKeyboardChoice(t *testing.T) {
 // 发送方等对方进来时的样子：短码要大，下面还要给一条"对方不装 Baozi 也能收"的网页地址。
 func TestShareP2PWaitingShot(t *testing.T) {
 	a := testApp(t)
-	s := &shareWindow{app: a, tab: 1}
+	s := &shareWindow{app: a, mode: shareSend, way: wayP2P}
 	a.cfg.Share.Signal = ""
 	s.signalInput = s.signalBase()
 	s.net = &netShare{
@@ -942,28 +991,131 @@ func TestShareP2PWaitingShot(t *testing.T) {
 
 func TestShareP2PViewRenders(t *testing.T) {
 	a := testApp(t)
-	s := &shareWindow{app: a, tab: 1}
 	a.cfg.Share.Signal = ""
-	s.signalInput = s.signalBase()
-	s.net = &netShare{win: s}
-	s.net.dir = `D:\Downloads`
 
+	// 发送页选了跨网：短码入口、文件入口、「怎么发」两张卡都在；信令服务收在「高级」里。
+	s := &shareWindow{app: a, mode: shareSend, way: wayP2P, advOpen: true}
 	tester := ui.NewTester(s.view, 760, 680)
 	tester.Frame()
 	for _, want := range []string{
-		"局域网链接", "跨网直传", "信令服务", "生成短码", "添加文件", "添加文件夹", "开始接收",
+		"发送", "接收", "生成短码", "添加文件", "添加文件夹", "怎么发",
+		"局域网", "跨网", "信令服务",
 	} {
 		if !tester.HasText(want) {
-			t.Fatalf("跨网页缺少 %q", want)
+			t.Fatalf("跨网发送页缺少 %q", want)
 		}
 	}
 	dumpPreview(t, tester)
+
+	// 接收页：只要短码，存盘位置等点了「开始接收」再问。
+	r := &shareWindow{app: a, mode: shareRecv}
+	r.net = &netShare{win: r}
+	rt := ui.NewTester(r.view, 760, 680)
+	rt.Frame()
+	for _, want := range []string{"对方的 6 位短码", "开始接收"} {
+		if !rt.HasText(want) {
+			t.Fatalf("接收页缺少 %q", want)
+		}
+	}
+	if rt.HasText("保存位置") {
+		t.Fatal("接收页不该摆「保存位置」：存哪儿在点开始接收时才问")
+	}
+	dumpPreview(t, rt)
+}
+
+// 短码没填够时「开始接收」必须是灰的：点了不该进状态机，也不该弹目录框。
+// 差几位由输入框那行的「3 / 6」和底栏状态说明。
+func TestShareRecvNeedsFullCode(t *testing.T) {
+	a := testApp(t)
+	s := &shareWindow{app: a, mode: shareRecv}
+	s.net = &netShare{win: s}
+	tr := ui.NewTester(func(c *ui.Context) { s.body(c, c.Theme()) }, 760, 620)
+	tr.Frame()
+
+	if err := tr.Click("开始接收"); err != nil {
+		t.Fatalf("点开始接收: %v", err)
+	}
+	tr.Frame()
+	if s.status != "" {
+		t.Fatalf("空码点下去不该有动作，实际提示 %q", s.status)
+	}
+	if sn := s.net.snapshot(); sn.role != "" {
+		t.Fatalf("空码不该进入接收状态，实际 role=%q", sn.role)
+	}
+
+	// 差一位同样点不动。
+	s.net.joinCode = "abcde"
+	tr.Frame()
+	_ = tr.Click("开始接收")
+	tr.Frame()
+	if s.status != "" {
+		t.Fatalf("5 位点下去不该有动作，实际提示 %q", s.status)
+	}
+
+	// 绕过按钮直接调也要挡住：说明差几位，且不弹目录框。
+	s.startRecvNow()
+	if !strings.Contains(s.status, "5 位") {
+		t.Fatalf("码不足应提示位数，实际 %q", s.status)
+	}
+	if s.pickingDir.Load() {
+		t.Fatal("码不足不该弹目录选择框")
+	}
+}
+
+// 「怎么发」两张卡要并排放进最小窗口：右边那张不能被推出窗口外，
+// 点卡片（不是点按钮）就要切换发送方式。
+func TestShareWayCardsFitNarrowWindow(t *testing.T) {
+	a := testApp(t)
+	s := &shareWindow{app: a, mode: shareSend, way: wayLAN}
+	const w, h = 640, 520
+	tr := ui.NewTester(func(c *ui.Context) { s.body(c, c.Theme()) }, w, h)
+	tr.Frame()
+	r, ok := tr.Find("跨网")
+	if !ok {
+		t.Fatal("没找到「跨网」卡")
+	}
+	if r.X+r.W > w-20 {
+		t.Fatalf("跨网卡右缘 %.0f 超出窗口内容区（窗口 %d）", r.X+r.W, w)
+	}
+	if err := tr.Click("跨网"); err != nil {
+		t.Fatalf("点跨网卡: %v", err)
+	}
+	tr.Frame()
+	if s.way != wayP2P {
+		t.Fatalf("点整张卡应切到跨网，实际 %d", s.way)
+	}
+}
+
+// 「怎么发」两张卡的样子：三种状态各出一张图，肉眼核对选中态够不够明确。
+func TestShareWayPickerShot(t *testing.T) {
+	a := testApp(t)
+	for _, c := range []struct {
+		name string
+		way  int
+		dark bool
+	}{
+		{"way-lan", wayLAN, false},
+		{"way-p2p", wayP2P, false},
+		{"way-dark", wayLAN, true},
+	} {
+		s := &shareWindow{app: a, mode: shareSend, way: c.way}
+		tr := ui.NewTester(func(ctx *ui.Context) { s.body(ctx, ctx.Theme()) }, 760, 680)
+		tr.SetDark(c.dark)
+		tr.Frame()
+		if !tr.HasText("怎么发") || !tr.HasText("局域网") || !tr.HasText("跨网") {
+			t.Fatalf("%s：卡片标题不全", c.name)
+		}
+		if !tr.HasText("✓ 已选") {
+			t.Fatalf("%s：选中的那张没有「✓ 已选」", c.name)
+		}
+		dumpPreviewAs(t, tr, c.name)
+	}
 }
 
 // 只收到一段文本的完成态：必须铺开、能复制，而不是只报一句"什么也没收到"。
 func TestShareP2PTextResultShot(t *testing.T) {
 	a := testApp(t)
-	s := &shareWindow{app: a, tab: 1}
+	s := &shareWindow{app: a, mode: shareRecv}
 	a.cfg.Share.Signal = ""
 	s.signalInput = s.signalBase()
 	s.net = &netShare{
@@ -992,7 +1144,8 @@ func TestShareSignalTestResultShot(t *testing.T) {
 	a := testApp(t)
 	s := &shareWindow{
 		app:        a,
-		tab:        1,
+		mode:       shareRecv,
+		advOpen:    true,
 		signalTest: signalBad,
 		signalMsg:  "连不上 https://signal.1jia.life：连接超时",
 		status:     "信令服务连不上",
@@ -1021,26 +1174,135 @@ func TestShareSignalTestResultShot(t *testing.T) {
 	}
 }
 
-// 局域网页也能顺带发一段文本：停了共享的状态下必须有那个输入框，
-// 否则用户只会想到"把话存成 txt 再发"。
-func TestShareLocalTextInputShot(t *testing.T) {
+// 局域网页要能发一段文本，也要能发文件——但一次只发一种，输入框和文件列表
+// 不会同时出现在同一屏上。
+func TestSharePickOneKindAtATime(t *testing.T) {
 	a := testApp(t)
 	src := filepath.Join(a.dataDir, "demo.txt")
 	if err := os.WriteFile(src, []byte("demo"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &shareWindow{
-		app:       a,
-		pending:   []share.Item{{Path: src, Name: "demo.txt", Size: 4}},
-		textDraft: "这里是顺手要递过去的一段话",
-	}
 
-	tester := ui.NewTester(s.view, 760, 720)
-	tester.Frame()
-	for _, want := range []string{"生成链接", "待分享", "demo.txt", "顺带发一段文本"} {
-		if !tester.HasText(want) {
-			t.Fatalf("局域网页缺少 %q", want)
+	// 文本模式：输入框就在「要发的东西」里，不用再展开什么。
+	txt := &shareWindow{app: a, pick: pickText, textDraft: "这里是顺手要递过去的一段话"}
+	tt := ui.NewTester(txt.view, 760, 720)
+	tt.Frame()
+	for _, want := range []string{"生成链接", "要发的东西", "添加文件", "添加文件夹",
+		"发一段文本", "13 字"} {
+		if !tt.HasText(want) {
+			t.Fatalf("文本模式缺少 %q", want)
 		}
 	}
-	dumpPreview(t, tester)
+	dumpPreview(t, tt)
+
+	// 文件模式：条目在，文本输入框不在。
+	files := &shareWindow{
+		app:     a,
+		pick:    pickFiles,
+		pending: []share.Item{{Path: src, Name: "demo.txt", Size: 4}},
+	}
+	ft := ui.NewTester(files.view, 760, 720)
+	ft.Frame()
+	for _, want := range []string{"要发的东西", "demo.txt", "1 项"} {
+		if !ft.HasText(want) {
+			t.Fatalf("文件模式缺少 %q", want)
+		}
+	}
+	if ft.HasText("这里是顺手要递过去的一段话") {
+		t.Fatal("文件模式下不该还挂着文本输入框")
+	}
+}
+
+// 三种东西互斥：换了种类，原来那批要清掉，并且状态栏要说出来。
+func TestShareAddSwitchesKind(t *testing.T) {
+	a := testApp(t)
+	src := filepath.Join(a.dataDir, "one.txt")
+	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.dataDir, "folder")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "in.txt"), []byte("y"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &shareWindow{app: a}
+	s.add(pickFiles, []string{src})
+	if s.pick != pickFiles || len(s.pending) != 1 {
+		t.Fatalf("加文件后应进入文件模式，实际 pick=%d n=%d", s.pick, len(s.pending))
+	}
+
+	// 换成文件夹：文件让位。
+	s.add(pickFolders, []string{dir})
+	if s.pick != pickFolders {
+		t.Fatalf("应切到文件夹模式，实际 %d", s.pick)
+	}
+	if len(s.pending) != 1 || !s.pending[0].Dir {
+		t.Fatalf("应只剩那一个文件夹，实际 %+v", s.pending)
+	}
+	if !strings.Contains(s.status, "移出") {
+		t.Fatalf("换种类要说明原来的条目去哪了，实际 %q", s.status)
+	}
+
+	// 反过来：从文本切回文件，文本清掉。
+	s2 := &shareWindow{app: a, pick: pickText, textDraft: "一段话"}
+	s2.add(pickFiles, []string{src})
+	if s2.textDraft != "" {
+		t.Fatalf("切到文件后文本应清掉，实际 %q", s2.textDraft)
+	}
+	if s2.pick != pickFiles {
+		t.Fatalf("应切到文件模式，实际 %d", s2.pick)
+	}
+}
+
+// 右键菜单要有「拷贝路径」，选了之后把路径写进状态栏（offline 下不碰真剪贴板）。
+func TestContextMenuCopyPath(t *testing.T) {
+	a := testApp(t)
+	a.hist.TouchEntry(history.Entry{Path: `C:\Windows\notepad.exe`, Name: "记事本", Kind: history.KindApp})
+	a.refilter()
+	stubAllIcons(a)
+	tr := ui.NewTester(a.view, panelWidth, panelHeight)
+	tr.Frame()
+
+	if err := tr.RightClick("记事本"); err != nil {
+		t.Fatalf("右键记事本：%v", err)
+	}
+	menu := tr.Menu()
+	found := false
+	for _, label := range menu {
+		if label == "拷贝路径" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("右键菜单里没有「拷贝路径」，实际菜单：%v", menu)
+	}
+	if err := tr.ChooseMenuItem("拷贝路径"); err != nil {
+		t.Fatalf("选「拷贝路径」：%v", err)
+	}
+	tr.Frame() // applyPending 在下一帧开头执行
+	if !strings.Contains(a.status, `C:\Windows\notepad.exe`) {
+		t.Fatalf("拷贝路径后状态栏没有显示路径，实际：%q", a.status)
+	}
+}
+
+// 命令类结果没有真实路径，「拷贝路径」要灰着不能点。
+func TestCommandResultCopyPathDisabled(t *testing.T) {
+	a := testApp(t)
+	a.query = "lock"
+	a.results = []search.Result{{Name: "锁屏", Kind: search.KindCommand}}
+	a.chosen = 0
+	stubAllIcons(a)
+	tr := ui.NewTester(a.view, panelWidth, panelHeight)
+	tr.Frame()
+	rect, ok := tr.Find("锁屏")
+	if !ok {
+		t.Fatal("渲染后找不到「锁屏」这一行")
+	}
+	tr.RightClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	if err := tr.ChooseMenuItem("拷贝路径"); err == nil {
+		t.Fatal("命令类结果也能选「拷贝路径」，应被禁用")
+	}
 }

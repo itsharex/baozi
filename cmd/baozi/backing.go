@@ -395,7 +395,39 @@ func (a *application) composeBackingInto(dst *image.RGBA, cx, cy, cw, ch, r, ins
 	// 玻璃采样：横向的源列号和权重只跟 x 有关，先算一遍存下来；纵向每行算一次。
 	// 逐像素就只剩 4 次查表和几次乘加（早先每像素都走一遍通用双线性，
 	// 1100×660 一次 15~18ms，拖动时节流都救不回来）。
+	//
+	// 但"完全实心"（透明度开关关掉、或拉到 0%）时，磨砂图上压的那层色是**满的**：
+	// frostImage 里 Tint 的 alpha 到 255，结果就是那个常量色，跟桌面长什么样毫无关系。
+	// 这时候还去一像素一像素地采样、查表、混合，纯粹白花钱 —— 缩放时每帧重烘一张
+	// 1200×800 要 8ms，掉帧就掉在这里。所以实心走下面这条"整行填色"的路。
+	solid := false
+	var solidR, solidG, solidB uint8
+	if glassTintAlpha >= 255 {
+		// 和 frostImage 的 Tint 用同一对颜色，换一处就等于换了两套观感。
+		// 跟 alphaBacking 无关：形状内部覆盖率恒为 1，预乘分支算出来的也是这个色、
+		// alpha 也是 255，两条路在内部本来就该一样。
+		solid = true
+		if a.deskDark {
+			solidR, solidG, solidB = 22, 22, 26
+		} else {
+			solidR, solidG, solidB = 247, 248, 252
+		}
+	}
+	var solidRow []uint8
+	if solid {
+		solidRow = make([]uint8, cw*4)
+		for i := 0; i < cw; i++ {
+			solidRow[i*4+0] = solidR
+			solidRow[i*4+1] = solidG
+			solidRow[i*4+2] = solidB
+			solidRow[i*4+3] = 255
+		}
+	}
 	gimg := a.frostSmall
+	if solid {
+		// 实心用不着磨砂图：省掉下面几轮按列预算（每次重烘都要重算一遍）。
+		gimg = nil
+	}
 	var gx0i, gx1i []int
 	var gfxs []float64
 	// 内部（离弧很远、覆盖率必为 1 的那一大片）走**最近邻**：磨砂图本身已经在
@@ -472,7 +504,11 @@ func (a *application) composeBackingInto(dst *image.RGBA, cx, cy, cw, ch, r, ins
 			gRow0 = gimg.Pix[(j0-gimg.Rect.Min.Y)*gimg.Stride:]
 			gRow1 = gimg.Pix[(j1-gimg.Rect.Min.Y)*gimg.Stride:]
 		}
-		gbx := gimg.Rect.Min.X
+		// 实心时 gimg 是 nil：这一行只为取源图起始列，没有图就是 0（用不到）。
+		gbx := 0
+		if gimg != nil {
+			gbx = gimg.Rect.Min.X
+		}
 		// 这一行的最近邻源行（内部快路径用）与双线性的两行（边缘带用）。
 		var gNearRow []uint8
 		if gimg != nil {
@@ -498,6 +534,14 @@ func (a *application) composeBackingInto(dst *image.RGBA, cx, cy, cw, ch, r, ins
 		// 重新采样值对不上，四角那圈会看出一道分界线。
 		edgeY := y < 3 || y >= ch-3
 		cornerY := y < r+2 || y >= ch-r-2
+		if solid && !edgeY && !cornerY {
+			// 实心 + 整行都在形状内部（离边界远超一个像素）：一次 copy 铺完。
+			// 主体上千万像素走的是内存带宽，不再是"每像素 4 次查表 + 4 次写"。
+			o0 := out.PixOffset(region.Min.X, y)
+			o1 := out.PixOffset(region.Max.X-1, y) + 4
+			copy(out.Pix[o0:o1], solidRow[region.Min.X*4:region.Max.X*4])
+			continue
+		}
 		for x := region.Min.X; x < region.Max.X; x++ {
 			o := out.PixOffset(x, y)
 			px := float64(x) + 0.5 - halfW
@@ -511,6 +555,11 @@ func (a *application) composeBackingInto(dst *image.RGBA, cx, cy, cw, ch, r, ins
 			}
 			if !exact || sdOut < -1.2 {
 				// 覆盖率必为 1（离边界超过一个像素）：最近邻取玻璃色就是全部工作。
+				// 实心时玻璃色是常量，连查表都不用。
+				if solid {
+					out.Pix[o+0], out.Pix[o+1], out.Pix[o+2], out.Pix[o+3] = solidR, solidG, solidB, 255
+					continue
+				}
 				if gNearRow != nil {
 					o0 := (gxn[x] - gbx) * 4
 					out.Pix[o+0] = gNearRow[o0]
@@ -537,6 +586,8 @@ func (a *application) composeBackingInto(dst *image.RGBA, cx, cy, cw, ch, r, ins
 				rr = float64(gRow0[o0+2])*(1-fx) + float64(gRow0[o1+2])*fx
 				r2 = float64(gRow1[o0+2])*(1-fx) + float64(gRow1[o1+2])*fx
 				gb = rr*(1-gfy) + r2*gfy
+			} else if solid {
+				gr, gg, gb = float64(solidR), float64(solidG), float64(solidB)
 			} else {
 				gr, gg, gb = float64(glassFallback[0]), float64(glassFallback[1]), float64(glassFallback[2])
 			}

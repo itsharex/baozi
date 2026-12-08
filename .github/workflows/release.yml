@@ -1,7 +1,7 @@
 name: release
 
-# 打 tag 就出安装包：三个 exe 打成一个 zip 挂到 Release 上。
-# 三个 exe 必须同目录（baozi.exe 会在自己旁边找 hook / index），所以不能拆开发。
+# 打 tag 就出安装包：Inno Setup 安装器 + 三个 exe 的 zip，都挂到 Release 上。
+# 三个 exe 必须同目录（baozi.exe 会在自己旁边找 hook / index），所以 zip 不能拆开发。
 on:
   push:
     tags: ['v*']
@@ -40,9 +40,20 @@ jobs:
           Compress-Archive -Path dist/baozi.exe, dist/baozi-hook.exe, dist/baozi-index.exe -DestinationPath "dist/baozi-$ver-windows-amd64.zip"
           Get-Item "dist/baozi-$ver-windows-amd64.zip" | Select-Object Name, Length
 
+      # Inno Setup 安装器（installer/baozi.iss）。版本号占位符由脚本替换成
+      # tag（去掉 v 前缀），产出 dist/baozi-<版本>-setup.exe。
+      # iss 语法在 build.yml 里每次 push/PR 都会校验过，这里出错多半是环境问题。
+      - name: installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          pwsh tools/build-installer.ps1 -Version "${{ github.ref_name }}"
+
       - name: publish
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/baozi-*-windows-amd64.zip
+          files: |
+            dist/baozi-*-windows-amd64.zip
+            dist/baozi-*-setup.exe
           generate_release_notes: true
           fail_on_unmatched_files: true

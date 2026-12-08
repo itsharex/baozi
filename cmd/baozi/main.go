@@ -73,6 +73,22 @@ const (
 
 	// maxPinned 是首页「已固定」区最多显示几个。
 	maxPinned = 12
+
+	// homeChrome 是首页网格之外、纵向要扣掉的固定高度（DIP 估算值）：
+	// 顶栏（搜索行 + 分割线）+ 底栏 + 分割线。跟 view() 的布局对应，改那里要跟着改。
+	// 估算：顶栏 padding 16×2 + 内容 ~24 + 分割线 1 ≈ 57；底栏 padding 9×2 + 内容 ~22 +
+	// 分割线 1 ≈ 41；合计 ≈ 100。
+	//
+	// 只在"还没量到实测值"的第一帧用：正常情况 homeGrid 每帧都会量出网格容器的
+	// 真实高度，换算成 a.homeChromeH（见 homeRowsFit），估算值根本没机会生效。
+	homeChrome = 100
+
+	// homeTitleStep 是一段标题行（"最近使用"/"已固定"）的估算高度：字号 11 × 行高
+	// ≈13 + 上下 padding 10+3 ≈ 26。同样只在首帧兜底，之后一律用实测的 a.homeTitleH。
+	homeTitleStep = 26
+
+	// homeMaxRows 是网格最多试算几行（只防极端值把循环拖长，正常用不到）。
+	homeMaxRows = 64
 )
 
 var searchIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>`))
@@ -365,6 +381,32 @@ type application struct {
 	pinHandles map[int]*ui.Handle
 	pinRects   []ui.Rect
 
+	// 首页网格的纵向几何，全部是**上一帧实测**的，不是估的：
+	//   homeBoxRect 网格容器（顶栏与底栏之间那块）的矩形；
+	//   homeChromeH 面板高度减这块矩形 = 网格之外的固定开销（顶栏 + 两条分割线 +
+	//               底栏），换字体、改字号它都对；
+	//   homeRowH    一行卡片的高度（图标 + 名字，取当帧最高的那张）；
+	//   homeTitleH  段标题行（"最近使用"/"已固定"）连内边距的高度。
+	//
+	// 为什么必须实测：容量以前按常量估（homeChrome / cardRowStep），那是照测试
+	// 环境的字体量的。真机用雅黑，行高和标题行都比常量高几像素，一屏四五行的
+	// 误差叠起来就是几十像素 —— 固定段的名字就压到底栏上（用户截图里那一幕）。
+	// 现在容量按实测几何算，常量只留给"还没量到"的第一帧。
+	homeBoxRect ui.Rect
+	homePanelH  float32
+	homePanelW  float32
+	homeChromeH float32
+	homeRowH    float32
+	homeTitleH  float32
+	// homeBox/homeTitleHandles/homeRowHandles 是量上面那几个数用的把手（上一帧
+	// 提交的矩形只在下一帧读得到，所以和固定卡一样走 Handle）。标题和行都按
+	// 出现顺序编号：一个 Handle 一帧只能绑一个元素，两段标题得各用各的。
+	homeBox          ui.Handle
+	homeTitleHandles []*ui.Handle
+	homeRowHandles   []*ui.Handle
+	homeTitleUsed    int
+	homeRowUsed      int
+
 	// listBar 是结果列表那条竖滚动条的**可按下区域**（上一帧提交的矩形）。
 	// 和固定卡是同一个道理：窗口拖动在 MyGoSurface 上子类化，比 UI 先拿到鼠标，
 	// 按在滚动条上拖时会被它当成"拖面板"，滚动条一步都动不了。按下那一点先问
@@ -459,6 +501,8 @@ func (a *application) applyPending() {
 	switch op {
 	case "folder":
 		a.openFolderAt(idx)
+	case "copypath":
+		a.copyPathAt(idx)
 	case "delete":
 		if a.hist.Remove(key) {
 			a.status = "已从历史删除：" + r.Name
@@ -486,8 +530,9 @@ func (a *application) applyPending() {
 		}
 	}
 	// 首页的两段（最近 / 已固定）都由历史推出来，删/固定之后必须重建。
+	// 条数按面板当前容量带；面板被拉大时 homeFitCapacity 会再补齐。
 	if a.query == "" {
-		a.results = a.historyResults(12)
+		a.results = a.historyResults(a.homeRecentCap())
 		a.choose(0)
 		return
 	}
@@ -516,7 +561,8 @@ func (a *application) applyPinMove(mv pinMove) {
 		return
 	}
 	a.status = fmt.Sprintf("已保存固定顺序：%s 移到第 %d 位", a.results[mv.from].Name, relTo+1)
-	a.results = a.historyResults(maxPinned)
+	// 条数按面板当前容量带；面板被拉大时 homeFitCapacity 会再补齐。
+	a.results = a.historyResults(a.homeRecentCap())
 	a.choose(recentTo + relTo)
 }
 
@@ -671,6 +717,11 @@ func (a *application) view(c *ui.Context) {
 		c.SetTheme(th)
 	}
 	t := c.Theme()
+	// 右键菜单走窗口内自绘（PopoverMenus）：圆角、阴影、跟随主题色，
+	// 不再弹系统原生菜单——面板自己有玻璃/主题，旁边突然冒出一块系统灰
+	// 菜单太突兀。模板图标（mygo.NewMenuIconSVG 转的线框）在这里会被
+	// 菜单文字色 tint，见 itemMenu 里的 IconColor。
+	c.SetMenuPresentation(ui.PopoverMenus)
 	// 面板统一用一套字体，见 panelFont。
 	usePanelFont(t)
 	root := c.Root()
@@ -690,6 +741,8 @@ func (a *application) view(c *ui.Context) {
 	}
 	// 右键菜单选的"删除 / 固定"在这里落地：此时还没开始遍历 results，改它不会越界。
 	a.applyPending()
+	// 面板被拉大、最近使用放得下更多卡时，把数据层补齐（渲染截断在 homeGrid 里）。
+	a.homeFitCapacity()
 
 	home := a.query == ""
 	if a.query != "" && c.Shortcut(0, ui.KeyEscape) {
@@ -992,14 +1045,25 @@ func (a *application) regexButton(c *ui.Context) {
 // 顺序照 Pane——常用的贴手，固定的沉底。
 func (a *application) homeGrid(c *ui.Context) {
 	t := c.Theme()
-	ui.Column(c).Grow(1).Children(func() {
+	// 本帧量到的行高先攒在局部变量里，函数末尾才落到 a.homeRowH：
+	// 容量（本函数前半段）要用上一帧的量，不能边建边改。
+	var rowH float32
+	a.homeRowUsed, a.homeTitleUsed = 0, 0
+	box := ui.Column(c).Grow(1).Bind(&a.homeBox)
+	box.Children(func() {
 		if len(a.results) == 0 {
 			ui.Text(c, "开始输入以搜索文件和应用；打开过的项目会留在这里").
 				TextColor(t.TextMuted).Padding(20)
 			return
 		}
+		// 段标题行的高度也量一下：它带 10/3 的上下内边距，字一换高度就变，
+		// 估出来的数会让"一屏放几行"差出小半行。
 		section := func(title string) {
-			ui.Text(c, title).FontSize(11).TextColor(t.TextMuted).Padding(10, 18, 3, 18)
+			el := ui.Text(c, title).FontSize(11).TextColor(t.TextMuted).
+				Padding(10, 18, 3, 18).Bind(a.homeTitleHandle())
+			if h := el.Bounds().H; h > 0 {
+				a.homeTitleH = h
+			}
 		}
 		// 不用 Grid：它的列宽是均分的，相同宽度下每列会比卡片宽、卡片居中会左右各空一截，
 		// 看着"占位很大"。这里自己拼行：卡片宽度走 cellWidth()、间距 cardGap，
@@ -1015,7 +1079,14 @@ func (a *application) homeGrid(c *ui.Context) {
 					// 顶部对齐是硬要求：卡片高度由"名字一行还是两行"决定，
 					// 默认的居中会让名字短的卡片整体往下沉，于是图标顶不齐、
 					// 标题也不在同一行（用户就是拿这个截图来指正的）。
-					row := ui.Row(c).Gap(cardGap).AlignItems(ui.Start).Children(func() {
+					row := ui.Row(c).Gap(cardGap).AlignItems(ui.Start).
+						Bind(a.homeRowHandle())
+					// 行高 = 这一排最高的那张卡（AlignItems(Start) 下就是行的内容高）。
+					// Bounds 读到的是上一帧摆好的盒子，所以首帧是 0，下一帧起准。
+					if h := row.Bounds().H; h > rowH {
+						rowH = h
+					}
+					row.Children(func() {
 						for i := start; i < end; i++ {
 							a.card(c, i)
 						}
@@ -1028,7 +1099,17 @@ func (a *application) homeGrid(c *ui.Context) {
 				}
 			})
 		}
+		// 两段各画几行由实测几何定（见 homeRowsFit）：最近使用能被上限截断，
+		// 固定段则按"面板还放得下几行"截断——宁可少画几张固定卡，也不能把
+		// 它们画到底栏上/面板外去。
+		fit := a.homeRowsFit()
 		recentTo := len(a.results) - a.pinnedCount
+		// 「最近使用」有数量限制：面板放得下多少张就显示多少张（容量按当前
+		// 宽高的实测几何算，见 homeRecentCap）。数据层可能带着更多条——面板
+		// 拉大之后 homeFitCapacity 会照新的容量把数据补齐。
+		if cap := fit.recentRows * cols; recentTo > cap {
+			recentTo = cap
+		}
 		if recentTo > 0 {
 			section("最近使用")
 			cards(0, recentTo)
@@ -1037,10 +1118,35 @@ func (a *application) homeGrid(c *ui.Context) {
 		// 内容多到放不下时它会被压成 0，固定段照样紧接其后。
 		ui.Row(c).Grow(1)
 		if a.pinnedCount > 0 {
-			section("已固定")
-			cards(recentTo, len(a.results))
+			// 固定段的起始索引是数据层里的真实位置（results 末尾 pinnedCount 条），
+			// 不是被 cap 截断后的 recentTo。recentTo 只决定最近使用段画几张：
+			// 面板缩小、最近使用被截断时，若拿 recentTo 当固定段起点，会把
+			// "被截断没显示的最近使用"也混进固定段一起画——固定段凭空多出
+			// 好几行，整个被顶出面板（缩放后固定区消失就是这么来的）。
+			pinShow := min(min(a.pinnedCount, maxPinned), fit.pinnedRows*cols)
+			if pinShow > 0 {
+				if fit.pinnedTitle {
+					section("已固定")
+				}
+				cards(len(a.results)-pinShow, len(a.results))
+			}
 		}
 	})
+	// 量网格容器：矩形是上一帧摆的，配套的面板高度得是**同一次布局**的那个，
+	// 否则缩放中"面板高 - 盒子高"会把这一帧的长度变化算成底栏变高了。
+	// 所以只在尺寸没变（homePanelH 与当前一致）时才更新，缩放的每一帧都不更新
+	// —— 顶栏底栏的高度本来就不随面板尺寸变。
+	pw, panelH := a.panelSize()
+	if b := a.homeBox.Bounds(c); b.H > 0 && float32(panelH) == a.homePanelH {
+		a.homeBoxRect = b
+		if chrome := float32(panelH) - b.H; chrome > 0 {
+			a.homeChromeH = chrome
+		}
+	}
+	a.homePanelH, a.homePanelW = float32(panelH), float32(pw)
+	if rowH > 0 {
+		a.homeRowH = rowH
+	}
 }
 
 // wrapName 把名字折成卡片能放下的样子，按"字宽"而不是"字符数"算。
@@ -1197,32 +1303,42 @@ func hoverTarget(prev ui.Point, known bool, abs ui.Point, chosen, i int) (int, u
 	return i, abs, true
 }
 
-// itemMenu 是首页卡片和结果行共用的右键菜单：固定 / 取消固定、打开所在文件夹、从历史删除。
+// itemMenu 是首页卡片和结果行共用的右键菜单：固定 / 取消固定、打开所在文件夹、
+// 拷贝路径、从历史删除。图标是模板位图（mygo.NewMenuIconSVG 转的线框），
+// 颜色跟着菜单文字色走；「从历史删除」用 Danger 色提示破坏性。
 func (a *application) itemMenu(m *ui.Menu, i int) {
 	if i < 0 || i >= len(a.results) {
 		return
 	}
+	ensureMenuIcons()
 	r := a.results[i]
 	key := resultKey(r)
 	if a.hist.IsPinned(key) {
-		if m.Item("取消固定").Chosen() {
+		if m.Item("取消固定").Icon(menuIcons.unpin).Chosen() {
 			a.pendingOp, a.pendingIdx = "unpin", i
 		}
 	} else {
-		if m.Item("固定到首页").Shortcut(ui.Ctrl, ui.KeyK).Chosen() {
+		if m.Item("固定到首页").Icon(menuIcons.pin).Shortcut(ui.Ctrl, ui.KeyK).Chosen() {
 			a.pendingOp, a.pendingIdx = "pin", i
 		}
 	}
 	// 命令类结果、shell: 这类没有真实路径，灰掉而不是点了才说"没有文件夹"。
 	// 和 Ctrl+Enter 是同一个动作，菜单里把快捷键也标出来，省得记两套。
-	folder := m.Item("打开所在文件夹").Shortcut(ui.Ctrl, ui.KeyEnter)
+	folder := m.Item("打开所在文件夹").Icon(menuIcons.folder).Shortcut(ui.Ctrl, ui.KeyEnter)
 	if !hasContainingFolder(r) {
 		folder.Disabled(true)
 	} else if folder.Chosen() {
 		a.pendingOp, a.pendingIdx = "folder", i
 	}
+	// 拷贝路径：和「打开所在文件夹」同一判据——命令类没有真实路径，灰掉。
+	copyPath := m.Item("拷贝路径").Icon(menuIcons.copy)
+	if !hasContainingFolder(r) {
+		copyPath.Disabled(true)
+	} else if copyPath.Chosen() {
+		a.pendingOp, a.pendingIdx = "copypath", i
+	}
 	m.Separator()
-	if m.Item("从历史删除").Danger().Chosen() {
+	if m.Item("从历史删除").Icon(menuIcons.trash).Danger().Chosen() {
 		a.pendingOp, a.pendingIdx = "delete", i
 	}
 }
@@ -1390,6 +1506,159 @@ func (a *application) panelSize() (int, int) {
 		}
 	}
 	return a.cfg.PanelSize()
+}
+
+// cardRowStep 是一行卡片的**估算**占位高度：卡片上下 padding 12 + 图标块 +
+// 名字两行（2×12 号字 ×1.2 行高 ≈ 29）+ 列内 gap 6。与 card() 和 pinMoveFor() 同源。
+//
+// 只当兜底用：首页容量正常按实测行高算（homeGrid 每帧量一行卡片多高，
+// 见 a.homeRowH），这个估算比真机字体矮几像素，靠它算容量会把固定段顶出去。
+func (a *application) cardRowStep() float32 {
+	return a.cardIcon() + 47
+}
+
+// homeFitCapacity 让数据层与面板容量对齐：面板容量比当前条数大时
+// （用户把面板拉大了，或图标调小了），把「最近使用」补齐到容量。
+// 容量变小不用管——homeGrid 渲染时截断，数据留着，面板再拉大时又放得下。
+// 容量每帧现算（面板尺寸在拖拽中也在变，不能只信上一帧的容量）。
+//
+// history 为空时不动 results：首页数据要么来自历史、要么来自测试/初始态手工
+// 构造的条目，前者该按容量对齐，后者（空历史）没有可对齐的来源，重建只会
+// 把现成的条目清空。所以这里以 history.Count() 为准，空历史直接返回。
+func (a *application) homeFitCapacity() {
+	if a.query != "" {
+		return
+	}
+	if a.hist.Len() == 0 {
+		return
+	}
+	cap := a.homeRecentCap()
+	if len(a.results)-a.pinnedCount >= cap {
+		return
+	}
+	a.results = a.historyResults(cap)
+	if a.chosen >= len(a.results) {
+		a.choose(len(a.results) - 1)
+	}
+}
+
+// homePinnedRows 是「已固定」段当前实际占几行：按数据层里真实的固定条数
+// 算（上限 maxPinned），而不是按面板还能塞多少预留满。固定区沉底、有
+// 自己的标题行，容量里必须先给它让出位置，不然最近使用条数一多就把它
+// 顶出面板——固定 3 个只占 1 行，就不该按整个面板的行数预留。
+func (a *application) homePinnedRows() int {
+	cols := a.gridCols()
+	n := min(a.pinnedCount, maxPinned)
+	if n <= 0 {
+		return 0
+	}
+	return (n + cols - 1) / cols
+}
+
+// homeRecentCap 是首页「最近使用」当前能容纳的卡片数：面板此刻的宽高
+// 放得下几行就乘几列（行数怎么算见 homeRowsFit）。
+//
+// 以前这里还乘了一个 homeRecentFloor 下限，靠 homeGrid 里另一段估算再掐回来。
+// 现在行数本身就是实测+逐行试出来的，下限强留的条数只会溢出，故去掉。
+func (a *application) homeRecentCap() int {
+	rows := a.homeRowsFit().recentRows
+	if rows <= 0 {
+		return 0
+	}
+	return rows * a.gridCols()
+}
+
+// homeRowsFit 算首页网格纵向放得下几行卡片，返回一帧的容量结算（见 homeFit）。
+//
+// 用的是**上一帧实测**的三个数——网格容器高度（换算成"面板高 - 顶栏底栏"）、
+// 一行卡片的高度、段标题行的高度——而不是估算常量。原因：估算常量是照测试
+// 环境的字体量的，真机雅黑的行高比它高几像素，一屏四五行叠起来就是几十像素，
+// 固定段的名字就压到底栏的键帽上（用户截图里那一幕）。
+//
+// 优先级照旧：固定段先占（它沉底、用户一眼要找），最近使用吃剩下的；
+// 连一行都放不下就返回 0，整段让位。
+func (a *application) homeRowsFit() homeFit {
+	pinnedRows, pinnedTitle := a.homePinnedRows(), true
+	pw, panelH := a.panelSize()
+	// 网格可用高度：优先用实测的"面板高 - 顶栏底栏"；还没量到（首帧）退回常量。
+	boxH := float32(panelH) - homeChrome
+	if a.homeChromeH > 0 {
+		boxH = float32(panelH) - a.homeChromeH
+	}
+	titleH, rowH := a.homeTitleH, a.homeRowH
+	if titleH <= 0 {
+		titleH = homeTitleStep
+	}
+	// 宽度刚变过：上一帧的行高是按另一个卡片宽度量的 —— 名字换不换行会变，
+	// 行高跟着变（差一行字 ≈ 十几像素）。这种时候按"两行名字"的上界估，
+	// 这一帧宁可少放一行，也不要让固定卡当场溢到底栏上。
+	if rowH <= 0 || (a.homePanelW > 0 && float32(pw) != a.homePanelW) {
+		rowH = a.cardRowStep()
+	}
+	// 固定段先占，但它自己也受面板高度约束：面板小到放不下全部固定卡时按行
+	// 截断（固定卡是用户手工钉的，但画到面板外面等于没画）。
+	for pinnedRows > 0 && homeSectionHeight(titleH, rowH, pinnedRows, true) > boxH {
+		pinnedRows--
+	}
+	if pinnedRows == 0 && a.pinnedCount > 0 &&
+		homeSectionHeight(titleH, rowH, 1, false) <= boxH {
+		// 连"标题 + 一行"都放不下：把段标题让出去，卡片本身优先
+		// ——固定卡是用户手工钉的，看不见等于没了；标题少画一次没人会注意。
+		pinnedRows, pinnedTitle = 1, false
+	}
+	// 逐行往上试：多一行还塞得下就加一行，塞不下就停。行高是实测的，
+	// 所以这里不需要"扣掉标题、除以行距"那套容易差半行的算式。
+	room := boxH - homeSectionHeight(titleH, rowH, pinnedRows, pinnedTitle)
+	recentRows := 0
+	for recentRows < homeMaxRows &&
+		homeSectionHeight(titleH, rowH, recentRows+1, true) <= room {
+		recentRows++
+	}
+	return homeFit{recentRows: recentRows, pinnedRows: pinnedRows, pinnedTitle: pinnedTitle}
+}
+
+// homeFit 是一帧的首页容量结算：两段各画几行，固定段的标题画不画。
+type homeFit struct {
+	recentRows  int
+	pinnedRows  int
+	pinnedTitle bool
+}
+
+// homeSectionHeight 是一段网格的纵向占位：段标题 + 卡片列。卡片列上下各 2 的
+// 内边距（见 homeGrid 的 Padding(2, cardGutter)），行与行之间隔 cardRowGap
+// ——N 行是 N 个卡高加 N-1 个行距。0 行整段不画，高度就是 0；
+// withTitle 为 false 表示这段只剩卡片、标题让位（见 homeRowsFit 的兜底）。
+func homeSectionHeight(titleH, rowH float32, rows int, withTitle bool) float32 {
+	if rows <= 0 {
+		return 0
+	}
+	h := 4 + float32(rows)*rowH + float32(rows-1)*cardRowGap
+	if withTitle {
+		h += titleH
+	}
+	return h
+}
+
+// homeRowHandle 给首页网格的第 n 行发一个把手（按行序数，每帧从零开始）。
+// 行数随面板宽高变，所以按需加长。
+func (a *application) homeRowHandle() *ui.Handle {
+	return nextHandle(&a.homeRowHandles, &a.homeRowUsed)
+}
+
+// homeTitleHandle 给第 n 个段标题发一个把手（同上）。
+func (a *application) homeTitleHandle() *ui.Handle {
+	return nextHandle(&a.homeTitleHandles, &a.homeTitleUsed)
+}
+
+// nextHandle 从池子里按顺序取一个把手，不够就加一个。参数用下标计数器而不是
+// append 返回值，是因为"这一帧取了几个"要跨调用累计。
+func nextHandle(pool *[]*ui.Handle, used *int) *ui.Handle {
+	if *used >= len(*pool) {
+		*pool = append(*pool, &ui.Handle{})
+	}
+	h := (*pool)[*used]
+	*used = *used + 1
+	return h
 }
 
 // cardIcon 是首页卡片里图标的边长。卡片里图标按"结果行图标 ×2.2"放大
@@ -1633,7 +1902,8 @@ func (a *application) refilter() {
 		log.Printf("query: %q", q)
 	}
 	if q == "" {
-		a.results = a.historyResults(12)
+		// 空查询 = 首页：按当前面板容量带数据（容量不够时 homeGrid 会截断渲染）。
+		a.results = a.historyResults(a.homeRecentCap())
 		a.choose(0)
 		return
 	}
@@ -2285,6 +2555,27 @@ func (a *application) copyDir(c *ui.Context) {
 		}
 		a.setStatus("已复制目录：" + dir)
 	})
+}
+
+// copyPathAt 把第 i 条结果的完整路径放进剪贴板（右键菜单「拷贝路径」）。
+// 和 copyDir 的区别：那里给的是所在目录，这里给的是路径本身——文件给文件全路径，
+// 目录给目录全路径。命令类没有真实路径，菜单里已经灰掉，这里再兜一次底。
+func (a *application) copyPathAt(i int) {
+	if i < 0 || i >= len(a.results) {
+		return
+	}
+	r := a.results[i]
+	if r.Path == "" || strings.HasPrefix(r.Path, "shell:") {
+		a.setStatus("这一项没有路径")
+		return
+	}
+	if a.offline {
+		// 测试环境没有剪贴板后端，只更新状态，不去碰它。
+		a.setStatus("已复制路径：" + r.Path)
+		return
+	}
+	mygo.Clipboard.WriteText(r.Path)
+	a.setStatus("已复制路径：" + r.Path)
 }
 
 // dirOf 是一条结果对应的目录：目录给自身，文件给所在目录，虚拟项（shell:）没有目录。
@@ -3587,6 +3878,11 @@ func main() {
 	// `baozi.exe --update-now`：不建窗口，直接查 + 装 + 退出（脚本会覆盖并重启）。
 	// 放在单实例锁之前 —— 它本来就是个一次性的短命进程，不该被已经在跑的那份挡住。
 	if handleUpdateFlag(os.Args[1:]) {
+		return
+	}
+	// `baozi.exe --uninstall`：无人值守卸载（停索引服务 + 删数据目录 + 退出），
+	// 给安装器和"托盘点不出来"留的退路，同样在单实例锁之前。
+	if handleUninstallFlag(os.Args[1:]) {
 		return
 	}
 	if !mygo.App.RequestSingleInstanceLock() {

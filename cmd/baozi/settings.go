@@ -97,11 +97,28 @@ type settingsWindow struct {
 
 	// 左栏导航：navSel 是选中的那一项，navList 是它的列表状态（键盘上下也能选）。
 	// navPrev 记上一帧选中的是谁，只有变了才滚；navJump 是"这一帧要滚到哪一段"，
-	// -1 表示不动——ScrollIntoView 每帧都调会让人没法手动滚走。
+	// -1 表示不动——跳转动画每帧都调会让人没法手动滚走。
 	navSel  int
 	navList ui.ListState
 	navPrev int
 	navJump int
+
+	// 右栏滚动与左栏的双向同步：
+	// track 由 Scroll 容器的 TrackScroll 驱动，记下滚到哪儿、能滚多远；
+	// anchors 记每一段卡片在"滚动内容坐标系"里的位置（每帧用 Bounds 折算）；
+	// sectionEls 是各段卡片的外层元素（每帧重建，供量位置用）。
+	//
+	// 点左栏导航 → 交给框架 ScrollIntoView（ScrollNearest + Smooth）：位移最小、
+	// 平滑，而且滚动量由真实排版算出来，点同一项每次都停在同一处。
+	// 右栏手动滚 → syncNavToScroll 反过来把左栏选中项跟过去（scroll spy）。
+	// navFromSpy 标明这次选中项是"跟着滚动变的"，不能反过来再触发一次跳转。
+	// spyY 记上次看到右栏滚到哪儿：只有滚动位置真的变了才反推左栏 ——
+	// 否则"点了导航但内容不用滚"时，左栏会被立刻改回去。
+	navFromSpy bool
+	spyY       float32
+	track      ui.ScrollState
+	anchors    map[int]float32
+	sectionEls []ui.Element
 
 	message string
 }
@@ -298,11 +315,14 @@ func (s *settingsWindow) view(c *ui.Context) {
 	if s.navList.Selected == nil {
 		s.navList.Selected = &s.navSel
 	}
-
-	// 左栏换了项：这一帧把右栏滚过去，随即清掉标记，免得每帧都把人拽回某一段。
+	// 左栏换了项：是用户点的/键盘选的才发跳转；跟着右栏滚动变的（navFromSpy）
+	// 只更新高亮，绝不能再反过来滚一次 —— 否则手一滚就被拽回去。
 	if s.navSel != s.navPrev {
+		if !s.navFromSpy {
+			s.navJump = s.navSel
+		}
+		s.navFromSpy = false
 		s.navPrev = s.navSel
-		s.navJump = s.navSel
 	}
 
 	ui.Column(c).Fill().Children(func() {
@@ -320,6 +340,11 @@ func (s *settingsWindow) view(c *ui.Context) {
 		ui.Overlay(c, func() {
 			ui.Column(c).Absolute().Left(0).Top(0).Size(pw, ph).
 				Radius(float32(glassClipRadius)).Clip().
+				// 画布：整窗铺一层近实的底色（浅色模式浅灰、深色模式深灰）。
+				// 玻璃底图只在四周弧边透出一线，中间这块画布让内容区成为一整片
+				// 底色，上面的白色卡片才有对比 —— Argus 那套"卡片浮在画布上"
+				// 的层次全靠它。
+				Background(settingsCanvas(t)).
 				Children(func() {
 					s.body(c, t)
 				})
@@ -333,25 +358,28 @@ func (s *settingsWindow) body(c *ui.Context, t *ui.Theme) {
 	// 顶栏（整条都能拖动窗口：这一版没有系统标题栏，没有它就拿不走窗口）
 	// 不带 DragWindow()：那会让 mygo/系统去拖窗口，DWM 直接搬运自绘 alpha 的
 	// 表面 —— 四角立刻变直、玻璃也丢。拖动由 subdrag.go 自己接管（顶栏空白区）。
-	ui.Row(c).Padding(20, 24, 14, 24).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Gap(2).Children(func() {
-			ui.Text(c, "Baozi 设置").FontSize(20).Bold()
-			ui.Text(c, "改动保存后立即生效；配置文件在 "+s.app.cfgPath).FontSize(11).TextColor(t.TextMuted)
+	//
+	// Argus 式顶栏：标题一行加粗，说明淡一号另起一行；关闭钮收小、
+	// 去掉符号，只留两个字 —— 顶栏是导航区，不是内容区。
+	ui.Row(c).Padding(16, 20, 12, 20).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Grow(1).Gap(3).Children(func() {
+			ui.Text(c, "Baozi 设置").FontSize(16).Bold()
+			ui.Text(c, "改动保存后立即生效；配置文件在 "+s.app.cfgPath).FontSize(11).TextColor(t.TextMuted).SingleLine()
 		})
 		// 隐藏了窗口按钮，得自己给一个关到托盘的口子。
-		if ui.Button(c, "✕ 关闭").Clicked() {
+		if ui.Button(c, "关闭").Clicked() {
 			s.win.Hide()
 			if s.glass != nil {
 				s.glass.hide()
 			}
 		}
 	})
-	ui.Divider(c)
 
-	// 左右两栏：左边是设置项，右边是实际内容。
-	ui.Row(c).Grow(1).Children(func() {
+	// 左右两栏：左边是设置项，右边是实际内容。栏与栏之间不再画 1px 分隔线 ——
+	// 画布底色加左右两块的留白已经把分区说清楚了，多一条线只会更"旧"。
+	// 底边留 12：右栏滚动到底时，最后一张卡片不会贴着底栏。
+	ui.Row(c).Grow(1).Padding(0, 20, 12, 20).Gap(16).Children(func() {
 		s.navColumn(c, t)
-		ui.Column(c).Width(1).FillHeight().Background(t.Border)
 		ui.Column(c).Grow(1).FillHeight().Children(func() {
 			if s.navSel == secCommands {
 				s.commandsPage(c, t)
@@ -361,8 +389,10 @@ func (s *settingsWindow) body(c *ui.Context, t *ui.Theme) {
 		})
 	})
 
+	// 底栏和正文之间一条浅线：顶栏没有线、底栏有线，动作区（保存）和
+	// 内容区的边界就出来了，又不至于把整窗切成三截。
 	ui.Divider(c)
-	ui.Row(c).Padding(12, 24).Gap(12).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Padding(12, 20, 14, 20).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, s.message).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
 		if ui.Button(c, "重新载入").Clicked() {
 			s.load()
@@ -373,45 +403,128 @@ func (s *settingsWindow) body(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// navColumn 是左栏：一列设置项，选中的那一条由 List 画成和结果列表一样的选中块。
+// navColumn 是左栏：一整块白色圆角卡片，里面是一列设置项。
+// 选中项由 List 自己画成 Accent 底（和主面板结果列表同一套），不再另加竖条 ——
+// 卡片本身已经把它和画布区分开了。
 func (s *settingsWindow) navColumn(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Width(212).FillHeight().Padding(14, 12).Gap(6).Children(func() {
-		ui.Text(c, "设置项").FontSize(11).TextColor(t.TextMuted).Padding(8, 8, 2, 4)
-		s.navList.Key = func(i int) any { return settingsNavItems[i] }
-		s.navList.Label = func(i int) string { return settingsNavItems[i] }
-		ui.List(c, &s.navList, len(settingsNavItems), func(i int) {
-			ui.Text(c, settingsNavItems[i]).FontSize(12).Padding(8, 9).SingleLine()
-		}).Grow(1)
-	})
-}
-
-// sectionsColumn 是右栏正文：四个大项目一段接一段，段与段之间用分隔线断开来。
-func (s *settingsWindow) sectionsColumn(c *ui.Context, t *ui.Theme) {
-	ui.Scroll(c).Grow(1).Children(func() {
-		ui.Column(c).Gap(0).Children(func() {
-			s.section(c, secHotkey, func() { s.hotkeySection(c, t) })
-			ui.Divider(c)
-			s.section(c, secAppearance, func() { s.appearanceSection(c, t) })
-			ui.Divider(c)
-			s.section(c, secFollow, func() { s.followSection(c, t) })
-			ui.Divider(c)
-			s.section(c, secRank, func() { s.rankSection(c, t) })
-			ui.Divider(c)
-			s.section(c, secIndex, func() { s.indexSection(c, t) })
-			ui.Divider(c)
-			s.section(c, secAbout, func() { s.aboutSection(c, t) })
-			ui.Divider(c)
+	ui.Column(c).Width(196).FillHeight().Padding(12, 0).Children(func() {
+		ui.Column(c).Grow(1).Background(settingsCard(t)).Radius(10).Clip().Children(func() {
+			ui.Column(c).Grow(1).Padding(10, 8).Gap(4).Children(func() {
+				s.navList.Key = func(i int) any { return settingsNavItems[i] }
+				s.navList.Label = func(i int) string { return settingsNavItems[i] }
+				ui.List(c, &s.navList, len(settingsNavItems), func(i int) {
+					ui.Text(c, settingsNavItems[i]).FontSize(13).Padding(8, 10).Radius(6).SingleLine()
+				}).Grow(1)
+			})
 		})
 	})
 }
 
-// section 给一段设置套上留白；左栏刚点中这一段时，在这一帧把它滚进视野。
-// ScrollIntoView 只在调用那一帧生效，否则用户自己滚走会被一直拽回来。
-func (s *settingsWindow) section(c *ui.Context, idx int, build func()) {
-	wrap := ui.Column(c).Padding(24, 24).Gap(0).Children(build)
+// sectionsColumn 是右栏正文：一段一张白色圆角卡片，卡片之间留 12 的缝 ——
+// 不再用分隔线，分组的活儿全交给留白（Argus 的做法）。
+//
+// 滚动容器挂 TrackScroll，位置记在 s.track 里。两个方向各管一头：
+// 点左栏 → section() 里交给框架 ScrollIntoView（位移最小 + 平滑）；
+// 手动滚 → 这里每帧量一遍卡片位置，再把左栏选中项跟过去。
+func (s *settingsWindow) sectionsColumn(c *ui.Context, t *ui.Theme) {
+	s.sectionEls = s.sectionEls[:0]
+	// 这一帧有没有跳转请求，要在建卡片之前记下来：section() 建到目标段时
+	// 会把它用掉并把 navJump 清成 -1。
+	jumped := s.navJump >= 0
+	scroll := ui.Scroll(c).TrackScroll(&s.track).Grow(1)
+	scroll.Children(func() {
+		ui.Column(c).Padding(12, 0, 16, 0).Gap(12).Children(func() {
+			s.section(c, t, secHotkey, func() { s.hotkeySection(c, t) })
+			s.section(c, t, secAppearance, func() { s.appearanceSection(c, t) })
+			s.section(c, t, secFollow, func() { s.followSection(c, t) })
+			s.section(c, t, secRank, func() { s.rankSection(c, t) })
+			s.section(c, t, secIndex, func() { s.indexSection(c, t) })
+			s.section(c, t, secAbout, func() { s.aboutSection(c, t) })
+		})
+	})
+	s.measureAnchors(scroll)
+	if jumped {
+		// 跳转刚交给框架（它下一帧才动），这一帧别做反向同步，
+		// 否则会把用户刚点的项按当前位置改回去。
+		return
+	}
+	s.syncNavToScroll()
+}
+
+// measureAnchors 记下每一段卡片在"滚动内容坐标系"里的位置。
+//
+// Bounds 给的是视口坐标，会随滚动一起变；减掉视口顶、再加上当前滚动量，
+// 折算出来的数就只跟排版有关，滚多少都不变 —— 拿它算跳转和判断"现在看到
+// 哪一段"才不会一会儿一个位置。
+func (s *settingsWindow) measureAnchors(scroll ui.Element) {
+	if s.anchors == nil {
+		s.anchors = make(map[int]float32, len(settingsNavItems))
+	}
+	top := scroll.Bounds().Y
+	for idx, el := range s.sectionEls {
+		// Bounds 对没有 state 的元素返回空 Rect，H 为 0，自然跳过。
+		if b := el.Bounds(); b.H > 0 {
+			s.anchors[idx] = b.Y - top + s.track.Y
+		}
+	}
+}
+
+// syncNavToScroll 让左栏跟着右栏走：右栏滚到哪一段，左栏就选哪一项。
+//
+// 判定用一条"阅读线"—— 视口顶往下 navSpyLine 处落在哪张卡片里，就算哪一段；
+// 滚到底时最后一段必然在眼前，直接选它（否则内容不够长的那一项永远选不上）。
+//
+// 两处克制：滚动位置没变就不插手（点了导航但内容不用滚时，别把选中项改回去）；
+// 跳转动画进行中也不插手（那段时间该由用户点的目标说了算）。
+func (s *settingsWindow) syncNavToScroll() {
+	if s.track.Scrolling() || s.track.Y == s.spyY {
+		return
+	}
+	s.spyY = s.track.Y
+	const navSpyLine = 72
+	line := s.track.Y + navSpyLine
+	best := -1
+	for idx := 0; idx <= secAbout; idx++ {
+		c, ok := s.anchors[idx]
+		if !ok {
+			continue
+		}
+		if c <= line {
+			best = idx
+		}
+	}
+	if s.track.MaxY > 0 && s.track.Y >= s.track.MaxY-1 {
+		best = secAbout
+	}
+	if best < 0 || best == s.navSel {
+		return
+	}
+	s.navSel = best
+	s.navFromSpy = true
+	// 左栏这一帧已经画过了，排一帧让高亮跟上。
+	if s.win != nil {
+		s.win.Update(func() {})
+	}
+}
+
+// section 把一段设置装进一张白色圆角卡片（标题 + 说明 + 内容），并把卡片
+// 外层元素收进 s.sectionEls，供每帧量位置用。
+//
+// 左栏这一帧点中了这一段，就把它交给 ScrollIntoView：ScrollNearest 表示
+// "滚动量最小、刚好露出来"，配 Smooth 就是平滑跟过去 —— 滚动量由框架按
+// 真实排版算，同一项点多少次都停在同一处。
+func (s *settingsWindow) section(c *ui.Context, t *ui.Theme, idx int, build func()) {
+	el := ui.Column(c).Background(ui.Transparent).Children(func() {
+		ui.Column(c).Background(settingsCard(t)).Radius(10).
+			Padding(16, 18).Gap(12).Children(build)
+	})
+	for len(s.sectionEls) <= idx {
+		s.sectionEls = append(s.sectionEls, ui.Element{})
+	}
+	s.sectionEls[idx] = el
 	if s.navJump == idx {
 		s.navJump = -1
-		wrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart, Animation: &ui.Smooth})
+		el.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollNearest, Animation: &ui.Smooth})
 	}
 }
 
@@ -421,7 +534,7 @@ func (s *settingsWindow) hotkeySection(c *ui.Context, t *ui.Theme) {
 		ui.Checkbox(c, &s.doubleCtrl, "双击 Ctrl 唤出面板")
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "两次 Ctrl 的最大间隔（毫秒）").FontSize(12).TextColor(t.TextMuted)
-			ui.NumberInput(c, &s.interval, 150, 900, 50).Width(120)
+			ui.NumberInput(c, &s.interval, 50, 900, 50).Width(120)
 			ui.Text(c, fmt.Sprintf("%.0f ms", s.interval)).FontSize(12).TextColor(t.TextMuted)
 		})
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
@@ -654,53 +767,53 @@ func (s *settingsWindow) commandsPage(c *ui.Context, t *ui.Theme) {
 		})
 	}
 
-	ui.Row(c).Grow(1).Children(func() {
-		// 左列：清单
-		ui.Column(c).Width(250).FillHeight().Children(func() {
-			ui.Row(c).Padding(16, 16, 6, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "命令").FontSize(13).Bold()
-				ui.Text(c, fmt.Sprintf("%d 条", len(s.cmds))).FontSize(11).TextColor(t.TextMuted)
-			})
-			ui.Column(c).Grow(1).Padding(6, 8).Children(func() {
-				if len(s.cmds) == 0 {
-					ui.Text(c, "还没有命令，点下面「新建」").FontSize(12).TextColor(t.TextMuted)
-					return
-				}
-				lst := ui.List(c, &s.cmdList, len(s.cmds), func(i int) {
-					ui.Column(c).Padding(6, 10).Gap(2).Children(func() {
-						ui.Text(c, s.cmds[i].Name).FontSize(13).SingleLine()
-						ui.Text(c, strings.Join(s.cmds[i].Keywords(), " · ")).FontSize(11).TextColor(t.TextMuted).SingleLine()
-					})
-				}).Grow(1)
-				if lst.Changed() {
-					// 换了选中的那条：下一个帧把右列的编辑框搬过去。
-					s.cmdSync = -1
-				}
-			})
-			ui.Row(c).Padding(8, 10).Gap(8).Children(func() {
-				if ui.Button(c, "新建").Clicked() {
-					s.newCommand()
-				}
-				if ui.Button(c, "删除").Clicked() {
-					s.deleteCommand()
-				}
+	// 命令页也是两张卡片：左边清单、右边表单，中间靠留白分开（不画分隔线）。
+	ui.Row(c).Grow(1).Padding(12, 0, 16, 0).Gap(12).Children(func() {
+		// 左列：清单（一张卡片）
+		ui.Column(c).Width(240).FillHeight().Background(settingsCard(t)).Radius(10).Clip().Children(func() {
+			ui.Column(c).Grow(1).Padding(12, 10).Gap(6).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "命令").FontSize(13).Bold()
+					ui.Text(c, fmt.Sprintf("%d 条", len(s.cmds))).FontSize(11).TextColor(t.TextMuted)
+				})
+				ui.Column(c).Grow(1).Children(func() {
+					if len(s.cmds) == 0 {
+						ui.Text(c, "还没有命令，点下面「新建」").FontSize(12).TextColor(t.TextMuted)
+						return
+					}
+					lst := ui.List(c, &s.cmdList, len(s.cmds), func(i int) {
+						ui.Column(c).Padding(6, 10).Radius(6).Gap(2).Children(func() {
+							ui.Text(c, s.cmds[i].Name).FontSize(13).SingleLine()
+							ui.Text(c, strings.Join(s.cmds[i].Keywords(), " · ")).FontSize(11).TextColor(t.TextMuted).SingleLine()
+						})
+					}).Grow(1)
+					if lst.Changed() {
+						// 换了选中的那条：下一个帧把右列的编辑框搬过去。
+						s.cmdSync = -1
+					}
+				})
+				ui.Row(c).Gap(8).Children(func() {
+					if ui.Button(c, "新建").Clicked() {
+						s.newCommand()
+					}
+					if ui.Button(c, "删除").Clicked() {
+						s.deleteCommand()
+					}
+				})
 			})
 		})
 
-		// 分隔
-		ui.Column(c).Width(1).FillHeight().Background(t.Border)
-
-		// 右列：表单
-		ui.Column(c).Grow(1).Children(func() {
+		// 右列：表单（一张卡片）
+		ui.Column(c).Grow(1).FillHeight().Background(settingsCard(t)).Radius(10).Clip().Children(func() {
 			if len(s.cmds) == 0 || s.cmdSel < 0 || s.cmdSel >= len(s.cmds) {
-				ui.Column(c).Grow(1).Children(func() {
+				ui.Column(c).Grow(1).Padding(18).Children(func() {
 					ui.Text(c, "左边选一条命令，或者点「新建」加一条。").FontSize(13).TextColor(t.TextMuted)
 				})
 				return
 			}
 			cmd := &s.cmds[s.cmdSel]
 			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).Padding(22, 18).Gap(14).Children(func() {
+				ui.Column(c).Padding(16, 18).Gap(12).Children(func() {
 					formField(c, t, "激活词", "")
 					ui.TextInput(c, &s.cmdAlias).Placeholder("关机, shut, shutdown")
 
@@ -839,13 +952,46 @@ func splitKeywords(text string) []string {
 }
 
 func sectionTitle(c *ui.Context, t *ui.Theme, title, desc string) {
-	ui.Column(c).Gap(2).Children(func() {
-		ui.Text(c, title).FontSize(14).Bold()
-		// desc 为空就整行不画：界面上只留标题，说明文字一律不摆出来。
+	// Argus 式卡片头：标题一行加粗，说明淡一号挂在下面；有说明时标题下加一条
+	// 浅分隔线，把"这段叫什么"和"这段有什么"分开。desc 为空就只留标题。
+	// 标题 15：和卡片正文（13）拉开一档层次，一眼能认出每段的"名头"。
+	ui.Column(c).Gap(6).Children(func() {
+		ui.Column(c).Gap(2).Children(func() {
+			ui.Text(c, title).FontSize(15).Bold()
+			// desc 为空就整行不画：界面上只留标题，说明文字一律不摆出来。
+			if desc != "" {
+				ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted)
+			}
+		})
 		if desc != "" {
-			ui.Text(c, desc).FontSize(11).TextColor(t.TextMuted)
+			ui.Divider(c)
 		}
 	})
+}
+
+// settingsCanvas 是设置窗的画布底色：浅色模式一层极浅的灰（比白色卡片深半档），
+// 深色模式一层深灰。玻璃底图只负责四周弧边那一线，中间由它铺平 ——
+// 白色卡片浮在这层底色上，层次就出来了。
+func settingsCanvas(t *ui.Theme) ui.Color {
+	if isDarkTheme(t) {
+		return ui.Hex("#1c1d21")
+	}
+	return ui.Hex("#f2f3f5")
+}
+
+// settingsCard 是卡片的底色：浅色模式纯白，深色模式比画布亮一档的深灰。
+func settingsCard(t *ui.Theme) ui.Color {
+	if isDarkTheme(t) {
+		return ui.Hex("#26272c")
+	}
+	return ui.Hex("#ffffff")
+}
+
+// isDarkTheme 看主题自带的 Dark 标志（LightTheme 是 false、DarkTheme 是 true）。
+// 不能拿 t.Background 的亮度判断：view() 里为了玻璃裁角把它清成了 Transparent
+// （全 0），亮度恒为 0，那样深色浅色都会被判成深色。
+func isDarkTheme(t *ui.Theme) bool {
+	return t.Dark
 }
 
 // iconCustomLabel 是下拉里"自定义"那一项：选它才露出像素滑杆。

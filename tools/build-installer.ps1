@@ -1,0 +1,126 @@
+﻿# 编译 Baozi 的 Inno Setup 安装器（installer/baozi.iss）。
+#
+# 用法：
+#   pwsh tools/build-installer.ps1                 # 版本号自动从 git describe 取
+#   pwsh tools/build-installer.ps1 -Version 0.4.6  # 手动指定版本
+#   pwsh tools/build-installer.ps1 -Check          # 只编译不产出（CI 校验用）
+#
+# 前提：
+#   - dist/ 里有三个 exe（先跑 tools/build.ps1）
+#   - 装了 Inno Setup 6（ISCC.exe 在 PATH、Chocolatey 或默认安装路径之一）
+#
+# 产出：dist/baozi-<版本>-setup.exe
+
+[CmdletBinding()]
+param(
+    [string]$Version = "",
+    [switch]$Check
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$Iss = Join-Path $RepoRoot "installer\baozi.iss"
+$Dist = Join-Path $RepoRoot "dist"
+
+# --- 版本号：参数 > git describe > 0.0.0 ---
+if (-not $Version) {
+    try {
+        # 形如 v0.4.6 或 v0.4.6-3-gabc1234；取 tag 部分并去掉 v 前缀
+        $Version = (git -C $RepoRoot describe --tags --abbrev=0 2>$null) -replace '^v', ''
+    } catch { $Version = "" }
+    if (-not $Version) {
+        $Version = (git -C $RepoRoot describe --tags 2>$null) -replace '^v', '' -replace '-.*$', ''
+    }
+}
+if (-not $Version) { $Version = "0.0.0" }
+Write-Host "==> 版本：$Version"
+
+# --- 检查 dist/ 里的三个 exe ---
+$Exes = @("baozi.exe", "baozi-hook.exe", "baozi-index.exe")
+foreach ($exe in $Exes) {
+    $p = Join-Path $Dist $exe
+    if (-not (Test-Path $p)) {
+        throw "缺少 $p —— 先运行 tools/build.ps1 生成三个 exe"
+    }
+}
+
+# --- 找 ISCC.exe ---
+function Find-Iscc {
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    # Chocolatey（没装 choco 时这个环境变量不存在，跳过）
+    if ($env:ChocolateyInstall) {
+        $chy = Join-Path $env:ChocolateyInstall "tools\innosetup\ISCC.exe"
+        if (Test-Path $chy) { return $chy }
+    }
+    # 默认安装路径（64 位与 32 位、各版本目录）
+    foreach ($base in @("${env:ProgramFiles(x86)}\Inno Setup 6", "$env:ProgramFiles\Inno Setup 6")) {
+        $p = Join-Path $base "ISCC.exe"
+        if (Test-Path $p) { return $p }
+    }
+    foreach ($d in (Get-ChildItem "${env:ProgramFiles(x86)}", "$env:ProgramFiles" -Filter "Inno Setup *" -Directory -ErrorAction SilentlyContinue)) {
+        $p = Join-Path $d.FullName "ISCC.exe"
+        if (Test-Path $p) { return $p }
+    }
+    # 自定义安装位置（winget/注册表里登记的 InstallLocation，如 C:\Tools\InnoSetup）
+    foreach ($hive in @("HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+                        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                        "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")) {
+        Get-ChildItem $hive -ErrorAction SilentlyContinue | ForEach-Object {
+            $rp = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+            if ($rp.DisplayName -like "*Inno Setup*" -and $rp.InstallLocation) {
+                $cand = Join-Path $rp.InstallLocation "ISCC.exe"
+                if (Test-Path $cand) { return $cand }
+            }
+        }
+    }
+    return $null
+}
+
+$Isc = Find-Iscc
+if (-not $Isc) {
+    throw @"
+找不到 Inno Setup 6 的 ISCC.exe。
+  Windows: winget install JRSoftware.InnoSetup
+  CI:      choco install innosetup
+"@
+}
+Write-Host "==> ISCC：$Isc"
+
+# --- 生成 iss 的临时副本：替换版本号占位符 ---
+# 副本必须留在 installer\ 目录里：ISCC 按脚本所在目录解析相对路径，
+# [Files] 的 ..\dist、[Languages] 的 ChineseSimplified.isl 才找得到。
+# 编译完在 finally 里删掉。
+$Tmp = Join-Path (Split-Path -Parent $Iss) "baozi-built.iss"
+try {
+    # 读进来按 UTF-8（PowerShell 5.1 的 Get-Content 不带 -Encoding 会按 ANSI 读）；
+    # 写回时带 BOM——Inno Setup 6 对无 BOM 的 UTF-8 同样会按 ANSI 读，
+    # 带 BOM 才能保证中文描述正常。
+    $Content = [System.IO.File]::ReadAllText($Iss, [System.Text.Encoding]::UTF8)
+    $Content = $Content -replace '#define MyAppVersion "0\.0\.0"', ('#define MyAppVersion "' + $Version + '"')
+    [System.IO.File]::WriteAllText($Tmp, $Content, (New-Object System.Text.UTF8Encoding($true)))
+
+    # 注意不能叫 $Args（PowerShell 保留变量）
+    $IscArgs = @()
+    if ($Check) { $IscArgs += "/Qp" }   # 静默：只校验编译，不写输出（CI 用）
+    $IscArgs += $Tmp
+
+    Write-Host "==> 编译安装器（$(if ($Check) {'校验模式'} else {"输出到 $Dist"})）"
+    & $Isc @IscArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC 编译失败（退出码 $LASTEXITCODE）"
+    }
+    if (-not $Check) {
+        $Out = Join-Path $Dist ("baozi-$Version-setup.exe")
+        if (Test-Path $Out) {
+            $Size = [math]::Round((Get-Item $Out).Length / 1MB, 1)
+            Write-Host "==> 完成：$Out（$Size MB）"
+        } else {
+            Write-Warning "编译成功但没在 $Dist 找到 baozi-$Version-setup.exe，请检查 OutputDir 设置"
+        }
+    } else {
+        Write-Host "==> 校验通过"
+    }
+} finally {
+    Remove-Item $Tmp -ErrorAction SilentlyContinue
+}

@@ -11,10 +11,10 @@ import (
 	"baozi/internal/config"
 	"baozi/internal/p2p"
 	"baozi/internal/share"
+	"baozi/internal/win"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/skip2/go-qrcode"
 )
 
 // 跨网互传：和局域网那条路并列的第二套通道。
@@ -48,11 +48,15 @@ type netShare struct {
 
 	stage p2pStage
 	role  string // sender / receiver
-	code  string // 本次的房间码
-	dir   string // 接收方落盘的目录
-	prog  p2p.Progress
-	note  string // 出错原因，或者"传完了"这类结论
-	via   string // direct / relay：数据有没有绕道中继
+	code  string // 本次的短码（局域网和跨网用的是同一个码）
+	// channel 是这次实际走通的通道："lan" = 局域网 HTTP 直取，"p2p" = 信令配对后
+	// WebRTC 直连。接收方是**先探局域网、探不到才走跨网**，所以这个值在
+	// 连上的那一刻才定下来；发送方由用户选的方式决定。
+	channel string
+	dir     string // 接收方落盘的目录
+	prog    p2p.Progress
+	note    string // 出错原因，或者"传完了"这类结论
+	via     string // direct / relay：数据有没有绕道中继
 
 	// text 是这次顺带要发出去的一段文本；gotText 是收到的那段。
 	// 文本不落盘——它就是拿来复制的，铺开成界面上的一个框更顺手。
@@ -67,11 +71,29 @@ type netShare struct {
 	lastPaint time.Time
 }
 
-// snap 一次性拷出视图要用的那几个字段，避免边读边被后台改。
-func (n *netShare) snap() (stage p2pStage, code string, prog p2p.Progress, note, via string) {
+// netSnap 是一次性拷出来的截面：视图只读它，不边读边被后台改。
+type netSnap struct {
+	stage   p2pStage
+	role    string // sender / receiver
+	code    string
+	channel string // lan / p2p
+	prog    p2p.Progress
+	note    string
+	via     string
+}
+
+func (n *netShare) snapshot() netSnap {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.stage, n.code, n.prog, n.note, n.via
+	return netSnap{
+		stage:   n.stage,
+		role:    n.role,
+		code:    n.code,
+		channel: n.channel,
+		prog:    n.prog,
+		note:    n.note,
+		via:     n.via,
+	}
 }
 
 // set 改状态并请求重绘。progress 回调很密（每 32KB 一次），所以这里限流，
@@ -127,6 +149,13 @@ func (n *netShare) setText(t string) {
 	n.paint(true)
 }
 
+// saveDir 读接收目录。dir 会在选目录的回调里被别的 goroutine 写，读也得过锁。
+func (n *netShare) saveDir() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.dir
+}
+
 func (n *netShare) got() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -161,7 +190,7 @@ func (s *shareWindow) startSend() {
 	items := s.list()
 	text := strings.TrimSpace(s.textDraft)
 	if len(items) == 0 && text == "" {
-		s.status = "先添加要发送的文件/文件夹，或者写一段文本"
+		s.status = "还没选要发的东西：点上面的「添加文件」「添加文件夹」或「发一段文本」"
 		s.win.Update(func() {})
 		return
 	}
@@ -200,27 +229,31 @@ func (s *shareWindow) startSend() {
 	go n.send(ctx, base, paths, text, n.code)
 }
 
-// startRecv 是接收方入口：拿对方的码连进去，把东西落到指定目录。
+// startRecv 是接收方入口：只认一个短码，通道不用选。
+//
+// 先在同一局域网里问一声有没有人认这个码：有就直接 HTTP 取（最快，也不依赖
+// 任何服务器）；没有才走跨网信令。用户输的码是同一个 —— 这就是"短码统一"的
+// 落地方式：不用先知道对方用的是哪条路。
 func (s *shareWindow) startRecv() {
-	base := s.signalBase()
-	if base == "" {
-		s.status = "先填信令服务地址（部署 signal 目录里的 Worker）"
-		s.win.Update(func() {})
-		return
-	}
 	if s.net == nil {
 		s.net = &netShare{win: s}
 	}
-	code := strings.ToLower(strings.TrimSpace(s.net.joinCode))
-	if len(code) != p2p.CodeLen {
-		s.status = fmt.Sprintf("短码是 %d 位，现在填了 %d 位", p2p.CodeLen, len(code))
+	code := share.NormalizeCode(s.net.joinCode)
+	if !share.Valid(code) {
+		s.status = fmt.Sprintf("短码是 %d 位，现在填了 %d 位", share.CodeLen, len(code))
 		s.win.Update(func() {})
 		return
 	}
 	if s.net.dir == "" {
-		s.status = "先选一个保存位置"
+		// 正常路径到不了这儿：点「开始接收」时已经把目录问好了。留着兜底，
+		// 免得哪条路径漏了弹框、文件最后落到进程当前目录去。
+		s.status = "没有选保存位置，这次没收"
 		s.win.Update(func() {})
 		return
+	}
+	// 输入框里留下规整后的形态：用户回头看一眼就知道自己输的是哪 6 位。
+	if s.net.joinCode != code {
+		s.net.joinCode = code
 	}
 
 	s.net.stop()
@@ -231,13 +264,71 @@ func (s *shareWindow) startRecv() {
 		n.role = "receiver"
 		n.code = code
 		n.stage = p2pWaiting
-		n.note = "正在连信令，等对方把连接信息递过来"
+		n.channel = ""
+		n.note = "正在局域网里找这个短码"
 		n.prog = p2p.Progress{}
 		n.via = ""
 	})
 	n.paint(true)
 
-	go n.recv(ctx, base, code, n.dir)
+	go n.recvAuto(ctx, code, n.dir)
+}
+
+// recvAuto 是接收方的总入口：局域网优先，探不到再落到跨网。
+func (n *netShare) recvAuto(ctx context.Context, code, dir string) {
+	peers, _ := share.Discover(ctx, code, 1200*time.Millisecond)
+	if ctx.Err() != nil {
+		return
+	}
+	if len(peers) > 0 {
+		peer := peers[0]
+		n.set(func() {
+			n.channel = "lan"
+			n.stage = p2pTransfer
+			n.note = "局域网里找到了（" + peer.IP + "），正在取文件"
+		})
+		paths, err := share.Pull(ctx, peer, code, dir, n.onLANProgress, n.setText)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			n.finish(lanDoneNote(paths, n.got() != "", dir))
+			return
+		}
+		// 找到了却取不回来（对方刚好停了共享、防火墙掐了连接）：不就地报死，
+		// 再试一次跨网 —— 对面要是同时也开着信令，这条路还能成。
+		n.set(func() {
+			n.channel = ""
+			n.note = "局域网取失败（" + err.Error() + "），改走跨网"
+		})
+	} else {
+		n.set(func() {
+			n.channel = "p2p"
+			n.stage = p2pLinking
+			n.note = "局域网里没找到这个码，改走跨网信令"
+		})
+	}
+	n.recvP2P(ctx, code, dir)
+}
+
+// onLANProgress 把局域网拉取的进度搬到同一个字段上，界面不用分两套画法。
+func (n *netShare) onLANProgress(p share.Progress) {
+	n.mu.Lock()
+	n.prog = p2p.Progress{Done: p.Done, Total: p.Total, File: p.File}
+	n.mu.Unlock()
+	n.paint(false)
+}
+
+func lanDoneNote(saved []string, gotText bool, dir string) string {
+	switch {
+	case gotText && len(saved) > 0:
+		return fmt.Sprintf("收到 1 段文本和 %d 项，已存到 %s", len(saved), dir)
+	case gotText:
+		return "收到一段文本，可以直接复制"
+	case len(saved) > 0:
+		return fmt.Sprintf("收到 %d 项，已存到 %s", len(saved), dir)
+	}
+	return "对方发完了，但没收到任何内容"
 }
 
 // send 是发送方的整条流水线：等对方 → 出 offer → 收 answer → 传文本和文件。
@@ -308,7 +399,7 @@ func (n *netShare) send(ctx context.Context, base string, paths []string, text, 
 	}
 
 	if err := peer.WaitOpen(linkCtx); err != nil {
-		n.fail(fmt.Errorf("直连没建立起来：%w", err))
+		n.fail(fmt.Errorf("跨网直连没建立起来：%w", err))
 		return
 	}
 	via := peer.CandidateType()
@@ -331,11 +422,13 @@ func (n *netShare) send(ctx context.Context, base string, paths []string, text, 
 	}
 }
 
-// recv 是接收方：等 offer → 回 answer → 收文件。
-func (n *netShare) recv(ctx context.Context, base, code, dir string) {
-	sig, err := p2p.Dial(ctx, base, code, "receiver")
+// recvP2P 是跨网那一段：等 offer → 回 answer → 收文件。
+// 走到这里时局域网已经试过了（见 recvAuto），所以失败信息都点明"跨网"，
+// 用户不会误以为是自己码输错了。
+func (n *netShare) recvP2P(ctx context.Context, code, dir string) {
+	sig, err := p2p.Dial(ctx, n.win.signalBase(), code, "receiver")
 	if err != nil {
-		n.fail(err)
+		n.fail(fmt.Errorf("跨网没连上：%w", err))
 		return
 	}
 	defer sig.Close()
@@ -347,7 +440,7 @@ func (n *netShare) recv(ctx context.Context, base, code, dir string) {
 	for {
 		m, err := sig.Recv(linkCtx)
 		if err != nil {
-			n.fail(fmt.Errorf("等对方发连接信息时断了：%w", err))
+			n.fail(fmt.Errorf("跨网等对方发连接信息时断了：%w", err))
 			return
 		}
 		if m.Type == "offer" {
@@ -374,12 +467,12 @@ func (n *netShare) recv(ctx context.Context, base, code, dir string) {
 		return
 	}
 	if err := sig.Send(ctx, p2p.Msg{Type: "answer", SDP: answer}); err != nil {
-		n.fail(fmt.Errorf("回连接信息失败：%w", err))
+		n.fail(fmt.Errorf("跨网回连接信息失败：%w", err))
 		return
 	}
 
 	if err := peer.WaitOpen(linkCtx); err != nil {
-		n.fail(fmt.Errorf("直连没建立起来：%w", err))
+		n.fail(fmt.Errorf("跨网直连没建立起来：%w", err))
 		return
 	}
 	via := peer.CandidateType()
@@ -391,7 +484,7 @@ func (n *netShare) recv(ctx context.Context, base, code, dir string) {
 
 	paths, err := p2p.Receive(ctx, peer.Channel(), dir, n.setText, n.onProgress)
 	if err != nil {
-		n.fail(fmt.Errorf("接收中断：%w", err))
+		n.fail(fmt.Errorf("跨网接收中断：%w", err))
 		return
 	}
 	switch {
@@ -406,36 +499,14 @@ func (n *netShare) recv(ctx context.Context, base, code, dir string) {
 	}
 }
 
-// p2pTab 画跨网这一页。
-func (s *shareWindow) p2pTab(c *ui.Context, t *ui.Theme) {
-	if s.net == nil {
-		s.net = &netShare{win: s}
-	}
-	n := s.net
-
+// signalPanel 是信令服务那一行，收在「高级」里：填一次，以后都记在配置里。
+func (s *shareWindow) signalPanel(c *ui.Context, t *ui.Theme) {
 	if !s.signalLoaded {
 		s.signalInput = s.signalBase()
 		s.signalLoaded = true
 	}
-
-	s.signalRow(c, t)
-
-	stage, code, prog, note, via := n.snap()
-
-	switch stage {
-	case p2pWaiting, p2pLinking, p2pTransfer:
-		s.p2pRunning(c, t, stage, code, prog, note, via)
-	case p2pDone, p2pFailed:
-		s.p2pResult(c, t, stage, note, via)
-	default:
-		s.p2pIdle(c, t)
-	}
-}
-
-// signalRow 是信令地址那一行：填一次，以后都记在配置里。
-func (s *shareWindow) signalRow(c *ui.Context, t *ui.Theme) {
+	ui.Text(c, "信令服务").FontSize(12).TextColor(t.TextMuted)
 	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "信令服务").FontSize(12).TextColor(t.TextMuted).Width(80)
 		ui.TextInput(c, &s.signalInput).Grow(1).SingleLine()
 		if ui.Button(c, "保存").Clicked() {
 			s.app.cfg.Share.Signal = strings.TrimSpace(s.signalInput)
@@ -447,7 +518,7 @@ func (s *shareWindow) signalRow(c *ui.Context, t *ui.Theme) {
 					s.status = "信令地址已保存"
 				}
 			}
-			s.win.Update(func() {})
+			s.refresh()
 		}
 		if ui.Button(c, "测试").Clicked() {
 			go s.testSignal()
@@ -524,231 +595,167 @@ func (s *shareWindow) testSignal() {
 	})
 }
 
-// p2pIdle 是"还没开始"的样子：发送和接收两栏并排。
-func (s *shareWindow) p2pIdle(c *ui.Context, t *ui.Theme) {
-	items := s.list()
-	ui.Row(c).Gap(28).AlignItems(ui.Start).Children(func() {
-		// 左：发送
-		ui.Column(c).Grow(1).Gap(10).Children(func() {
-			ui.Text(c, "发送").FontSize(14).Bold()
-			if len(items) == 0 {
-				ui.Text(c, "还没加东西。选文件或文件夹，加完点「生成短码」。").
-					FontSize(12).TextColor(t.TextMuted)
-			} else {
-				ui.Text(c, fmt.Sprintf("要发的 %d 项，共 %s", len(items), humanSize(sumSize(items)))).
-					FontSize(12).TextColor(t.TextMuted)
-			}
-
-			ui.Row(c).Gap(8).Children(func() {
-				if ui.Button(c, "添加文件").Clicked() {
-					go s.pickFiles()
-				}
-				if ui.Button(c, "添加文件夹").Clicked() {
-					go s.pickFolder()
-				}
-			})
-
-			// 加了什么得看得见，加错了能就地移除——不然只能凭记忆。
-			s.itemsBrief(c, t)
-
-			// 顺手发一段文本：一条命令、一串地址、一份口令。
-			// 这种时候存成 txt 让对方再去翻下载目录，纯属多绕两步。
-			ui.Text(c, "也可以只发一段文本").FontSize(12).TextColor(t.TextMuted)
-			ui.TextArea(c, &s.textDraft).Height(72).FontSize(12).
-				Placeholder("贴一条命令、一个地址、一段口令…… 对方在接收端直接复制")
-
-			if ui.PrimaryButton(c, "生成短码").Clicked() {
-				s.startSend()
-			}
-			ui.Text(c, "生成 6 位短码；对方输码，或者用浏览器打开链接都能收").
-				FontSize(11).TextColor(t.TextMuted)
-		})
-
-		// 右：接收。只要一个短码，保存位置等点了「开始接收」再问。
-		ui.Column(c).Width(300).Gap(10).Children(func() {
-			ui.Text(c, "接收").FontSize(14).Bold()
-			ui.Text(c, "对方给了短码就填在这里").FontSize(12).TextColor(t.TextMuted)
-			ui.TextInput(c, &s.net.joinCode).SingleLine().Grow(1)
-			if ui.PrimaryButton(c, "开始接收").Clicked() {
-				go s.pickDirThenRecv()
-			}
-			ui.Text(c, "点了会先让你选保存位置，选好才开始连").
-				FontSize(11).TextColor(t.TextMuted)
-		})
-	})
-	if s.net.joinCode != "" {
-		// 只留短码字符集里的，顺手转小写：手输容易带空格和大写。
-		clean := sanitizeCode(s.net.joinCode)
-		if clean != s.net.joinCode {
-			s.net.joinCode = clean
-		}
-	}
-}
-
-// itemsBrief 是发送栏里的文件清单：加了什么看得见，加错了能就地移除。
-func (s *shareWindow) itemsBrief(c *ui.Context, t *ui.Theme) {
-	for _, it := range s.list() {
-		itPath, itName, itSize, itDir := it.Path, it.Name, it.Size, it.Dir
-		ui.Row(c).Padding(6, 10).Gap(10).AlignItems(ui.Center).Radius(8).Background(t.Surface).
-			Children(func() {
-				label := "文件"
-				if itDir {
-					label = "文件夹"
-				}
-				ui.Text(c, itName).FontSize(12).SingleLine().Grow(1)
-				ui.Text(c, fmt.Sprintf("%s · %s", label, humanSize(itSize))).
-					FontSize(11).TextColor(t.TextMuted)
-				if ui.Button(c, "移除").Clicked() {
-					s.remove(itPath)
-					s.win.Update(func() {})
-				}
-			})
-	}
-}
-
-func (s *shareWindow) p2pRunning(c *ui.Context, t *ui.Theme, stage p2pStage, code string, prog p2p.Progress, note, via string) {
-	if s.net.role == "sender" && code != "" {
+// p2pFlow 画跨网这条路「正在跑 / 刚跑完」的样子。发送方和接收方共用：
+// 发送方多一块「短码 + 链接 + 二维码」，接收方只有进度和结论。
+// 按钮一律不在页面里——都在底栏那个固定位置，省得每块内容自带一套。
+func (s *shareWindow) p2pFlow(c *ui.Context, t *ui.Theme, sn netSnap) {
+	if sn.role == "sender" && sn.code != "" {
 		pageURL := ""
 		if base := strings.TrimRight(s.signalBase(), "/"); base != "" {
-			pageURL = base + "/r?code=" + code
+			pageURL = base + "/r?code=" + sn.code
 		}
-		// 链接一变就重画二维码。按 256 出图再缩到 140，边上不会糊。
-		if pageURL != "" && s.qrURL != pageURL {
-			if png, err := qrcode.Encode(pageURL, qrcode.Medium, 256); err == nil {
-				if bm, err := ui.DecodeBitmap(png); err == nil {
-					s.qr, s.qrURL = bm, pageURL
-				}
+		if pageURL != "" {
+			s.ensureQR(pageURL)
+		}
+		ui.Row(c).Gap(20).AlignItems(ui.Start).Children(func() {
+			if s.qr != nil && pageURL != "" {
+				ui.Column(c).Padding(8).Radius(10).Background(t.Surface).Children(func() {
+					ui.Image(c, s.qr).Size(140, 140)
+				})
 			}
-		}
-
-		ui.Row(c).Gap(18).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Grow(1).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).Gap(8).Children(func() {
 				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "短码").FontSize(12).TextColor(t.TextMuted)
-					ui.Text(c, code).FontSize(32).Bold()
-					if ui.Button(c, "复制短码").Clicked() {
-						mygo.Clipboard.WriteText(code)
+					ui.Text(c, sn.code).FontSize(28).Bold()
+					if ui.Button(c, s.copyLabel(c, sn.code, "复制", "已复制")).Clicked() {
+						mygo.Clipboard.WriteText(sn.code)
 						s.status = "短码已复制"
+						s.markCopied(sn.code)
+						s.refresh()
 					}
 				})
-
 				if pageURL != "" {
-					ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "链接").FontSize(12).TextColor(t.TextMuted)
-						ui.Text(c, pageURL).FontSize(13).SingleLine().Grow(1)
-						if ui.Button(c, "复制链接").Clicked() {
-							mygo.Clipboard.WriteText(pageURL)
-							s.status = "接收页链接已复制"
-						}
-					})
-					ui.Text(c, "手机扫右边的码，或把链接发给对方——浏览器打开就能收，不用装 Baozi").
-						FontSize(11).TextColor(t.TextMuted)
+					s.copyBox(c, t, pageURL, "复制链接", "链接已复制")
+					s.tip(c, t, "手机扫码，或把链接发给对方——浏览器打开就能收，不用装 Baozi", false)
 				}
-				ui.Text(c, "装了 Baozi 的一方也可以直接输这 6 位短码").FontSize(11).TextColor(t.TextMuted)
+				s.tip(c, t, "装了 Baozi 的一方也可以直接输这 6 位短码", true)
 			})
-			if s.qr != nil {
-				ui.Image(c, s.qr).Size(140, 140)
-			}
 		})
-	}
-
-	ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Spinner(c)
-		ui.Text(c, note).FontSize(12).TextColor(t.TextMuted).Grow(1).SingleLine()
-		if via != "" {
-			label := "直连"
-			if via == "relay" {
-				label = "经中继"
-			}
-			ui.Badge(c, label)
+		if len(s.list()) > 0 {
+			s.itemsBlock(c, t, "正在发送", "")
 		}
-	})
-
-	if stage == p2pTransfer {
-		ratio := 0.0
-		if prog.Total > 0 {
-			ratio = float64(prog.Done) / float64(prog.Total)
-		}
-		ui.Progress(c, ratio).Width(480)
-		ui.Text(c, fmt.Sprintf("%s / %s　%s",
-			humanSize(prog.Done), humanSize(prog.Total), shortName(prog.File))).
-			FontSize(11).TextColor(t.TextMuted).SingleLine()
 	}
 
-	// 取消按钮不该占满整行：它是个次要动作，宽度按文字来。
-	ui.Row(c).Children(func() {
-		if ui.Button(c, "取消").Clicked() {
-			s.net.stop()
-			s.net.reset()
-			s.status = "已取消"
-			s.win.Update(func() {})
-		}
-	})
-}
-
-func (s *shareWindow) p2pResult(c *ui.Context, t *ui.Theme, stage p2pStage, note, via string) {
-	color := t.Text
-	if stage == p2pFailed {
-		color = t.Danger
-	}
-	ui.Text(c, note).FontSize(13).TextColor(color)
-	if via != "" {
-		ui.Text(c, "本条连接方式："+via).FontSize(11).TextColor(t.TextMuted)
-	}
-
-	// 收到的文本直接铺开：它存在的意义就是被复制走，塞进一个文件里没道理。
-	if text := s.net.got(); text != "" {
+	switch sn.stage {
+	case p2pWaiting, p2pLinking, p2pTransfer:
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "收到的文本").FontSize(12).TextColor(t.TextMuted)
-			if ui.Button(c, "复制文本").Clicked() {
-				mygo.Clipboard.WriteText(text)
-				s.status = "文本已复制"
+			ui.Spinner(c)
+			ui.Text(c, sn.note).FontSize(12).TextColor(t.TextMuted).Grow(1).SingleLine()
+			// 走通的通道要说出来：局域网直取和跨网直连，快慢和代价都不一样。
+			if sn.channel == "lan" {
+				ui.Badge(c, "局域网")
+			} else if sn.via != "" {
+				ui.Badge(c, viaLabel(sn.via))
 			}
-			ui.Text(c, fmt.Sprintf("%d 个字符", len([]rune(text)))).
-				FontSize(11).TextColor(t.TextMuted)
 		})
-		// 只读：要改也是在对方那边改，这里只负责看和复制。
-		shown := text
-		ui.TextArea(c, &shown).Height(96).FontSize(12).ReadOnly(true)
-	}
-
-	if ui.PrimaryButton(c, "再来一次").Clicked() {
-		s.net.reset()
-		s.win.Update(func() {})
+		if sn.stage == p2pTransfer {
+			ratio := 0.0
+			if sn.prog.Total > 0 {
+				ratio = float64(sn.prog.Done) / float64(sn.prog.Total)
+			}
+			ui.Progress(c, ratio).Width(520)
+			ui.Text(c, fmt.Sprintf("%s / %s　%s",
+				humanSize(sn.prog.Done), humanSize(sn.prog.Total), shortName(sn.prog.File))).
+				FontSize(11).TextColor(t.TextMuted).SingleLine()
+		}
+	case p2pDone, p2pFailed:
+		color := t.Text
+		if sn.stage == p2pFailed {
+			color = t.Danger
+		}
+		ui.Text(c, sn.note).FontSize(13).TextColor(color)
+		switch {
+		case sn.channel == "lan":
+			ui.Text(c, "这条是局域网直取的，没经过任何服务器").FontSize(11).TextColor(t.TextMuted)
+		case sn.via != "":
+			ui.Text(c, "本条连接方式："+viaLabel(sn.via)).FontSize(11).TextColor(t.TextMuted)
+		}
+		// 收完最想干的事就是去看一眼：给个入口，别让人再去开资源管理器找。
+		if sn.role == "receiver" && sn.stage == p2pDone {
+			if dir := s.net.saveDir(); dir != "" {
+				ui.Row(c).Children(func() {
+					if ui.Button(c, "打开保存位置").Clicked() {
+						if err := mygo.Shell.OpenPath(dir); err != nil {
+							s.status = "打开失败：" + err.Error()
+						}
+						s.refresh()
+					}
+				})
+			}
+		}
+		// 收到的文本直接铺开：它存在的意义就是被复制走，塞进文件里没道理。
+		if text := s.net.got(); text != "" {
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "收到的文本").FontSize(12).TextColor(t.TextMuted)
+				if ui.Button(c, s.copyLabel(c, text, "复制文本", "已复制")).Clicked() {
+					mygo.Clipboard.WriteText(text)
+					s.status = "文本已复制"
+					s.markCopied(text)
+					s.refresh()
+				}
+				ui.Text(c, fmt.Sprintf("%d 个字符", len([]rune(text)))).
+					FontSize(11).TextColor(t.TextMuted)
+			})
+			// 只读：要改也是在对方那边改，这里只负责看和复制。
+			shown := text
+			ui.TextArea(c, &shown).Height(96).FontSize(12).ReadOnly(true)
+		}
 	}
 }
 
 // pickDirThenRecv 是接收方的入口：先问存哪儿，选好了才真正开始连。
 // 顺序反过来的话，用户点了"开始接收"却不知道文件会落到哪，还得回头找那个目录开关。
+//
+// 对话框默认落在上次存过的目录（config.Share.RecvDir）：常收东西的人多半
+// 一直用同一个文件夹，每次都要重新点进目录树太烦。
 func (s *shareWindow) pickDirThenRecv() {
+	defer s.pickingDir.Store(false)
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Parent:    s.win,
-		Title:     "选择接收保存位置",
-		Directory: true,
+		Parent:      s.win,
+		Title:       "选择接收保存位置",
+		ButtonLabel: "存到这里",
+		Directory:   true,
+		DefaultPath: s.lastRecvDir(),
 	})
 	if err != nil {
 		s.win.Update(func() { s.status = "选目录失败：" + err.Error() })
 		return
 	}
 	if len(paths) == 0 {
-		return // 取消了就别进"等对方"的状态
-	}
-	s.net.set(func() { s.net.dir = paths[0] })
-	s.startRecv()
-}
-
-func (s *shareWindow) pickSaveDir() {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Parent: s.win, Title: "选择接收保存位置", Directory: true})
-	if err != nil {
-		s.win.Update(func() { s.status = "选目录失败：" + err.Error() })
-		return
-	}
-	if len(paths) == 0 {
+		// 取消了就别进"等对方"的状态，把话说明白。
+		s.win.Update(func() { s.status = "没有选保存位置，这次没收" })
 		return
 	}
 	dir := paths[0]
 	s.net.set(func() { s.net.dir = dir })
-	s.win.Update(func() { s.status = "保存位置：" + dir })
+	s.rememberRecvDir(dir)
+	s.startRecv()
+}
+
+// lastRecvDir 是目录对话框的默认位置：上次存过的目录，第一次用就给「下载」。
+// 给个具体目录总比让对话框落在上次浏览的某个莫名其妙的文件夹里好。
+func (s *shareWindow) lastRecvDir() string {
+	if s.app != nil && s.app.cfg.Share.RecvDir != "" {
+		return s.app.cfg.Share.RecvDir
+	}
+	return win.Downloads()
+}
+
+// rememberRecvDir 把这次选的目录记进配置，下次弹框直接落在那儿。
+// 配置在别处也被读（界面线程），所以改动放进 Update 里，和界面一条线程。
+func (s *shareWindow) rememberRecvDir(dir string) {
+	if s.app == nil {
+		return
+	}
+	s.win.Update(func() {
+		s.app.cfg.Share.RecvDir = dir
+		if s.app.cfgPath == "" {
+			return
+		}
+		if err := config.Save(s.app.cfg, s.app.cfgPath); err != nil {
+			log.Printf("保存接收目录: %v", err)
+		}
+	})
 }
 
 // sumSize 把待发的条目加起来，给"要发多少"用。
@@ -760,11 +767,15 @@ func sumSize(items []share.Item) int64 {
 	return n
 }
 
-func dirLabel(dir string) string {
-	if dir == "" {
-		return "还没选保存位置"
+// viaLabel 把候选类型翻成人话：direct 是两端打洞直连，relay 是绕了一趟中继。
+func viaLabel(v string) string {
+	switch v {
+	case "direct":
+		return "直连"
+	case "relay":
+		return "经中继"
 	}
-	return dir
+	return v
 }
 
 // shortName 只留文件名，进度那行不显示整条路径。
@@ -776,21 +787,6 @@ func shortName(p string) string {
 		return p[i+1:]
 	}
 	return p
-}
-
-// sanitizeCode 只保留短码字符集里的小写字符，并截到 6 位。
-func sanitizeCode(s string) string {
-	s = strings.ToLower(strings.TrimSpace(s))
-	var b strings.Builder
-	for _, r := range s {
-		if strings.ContainsRune("23456789abcdefghjkmnpqrstuvwxyz", r) {
-			b.WriteRune(r)
-		}
-		if b.Len() >= p2p.CodeLen {
-			break
-		}
-	}
-	return b.String()
 }
 
 // signalBase 是当前该用的信令地址：配置里填过就用它，没填过就用内置默认。

@@ -2,13 +2,14 @@ package p2p
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
+
+	"baozi/internal/code"
 
 	"github.com/coder/websocket"
 )
@@ -20,9 +21,9 @@ import (
 // 两边在 Worker 的同一个 Durable Object 实例里配对。
 
 const (
-	// codeChars 去掉了 0/o/1/l/i 这些看着像的字符：这码要靠人念、靠手输。
-	codeChars = "23456789abcdefghjkmnpqrstuvwxyz"
-	CodeLen   = 6
+	// CodeLen 是短码长度。字符集和生成规则在 internal/code 里 —— 局域网分享
+	// 用的是同一个码，两边各写一份迟早会走岔。
+	CodeLen = code.Len
 )
 
 // Msg 是两端互传的信封。服务端做纯转发，除了 peer_joined / peer_left 之外不看内容。
@@ -34,19 +35,8 @@ type Msg struct {
 	Candidate json.RawMessage `json:"candidate,omitempty"`
 }
 
-// NewCode 生一个 6 位短码。
-func NewCode() string {
-	b := make([]byte, CodeLen)
-	if _, err := rand.Read(b); err != nil {
-		// crypto/rand 失败在 Windows 上基本不可能，真发生了也别用可预测的值。
-		panic("p2p: 取随机数失败: " + err.Error())
-	}
-	out := make([]byte, CodeLen)
-	for i, v := range b {
-		out[i] = codeChars[int(v)%len(codeChars)]
-	}
-	return string(out)
-}
+// NewCode 生一个 6 位短码（和局域网分享用的是同一套码）。
+func NewCode() string { return code.New() }
 
 // Signal 是一条到信令服务的 WebSocket。
 type Signal struct {
@@ -99,17 +89,7 @@ func wsURL(base, code, role string) (string, error) {
 	return b + "/ws?code=" + code + "&role=" + role, nil
 }
 
-func validCode(code string) bool {
-	if len(code) != CodeLen {
-		return false
-	}
-	for _, r := range code {
-		if !strings.ContainsRune(codeChars, r) {
-			return false
-		}
-	}
-	return true
-}
+func validCode(c string) bool { return code.Valid(c) }
 
 // Health 探一下服务在不在，给设置页的"测试"按钮用。
 func Health(ctx context.Context, base string) error {

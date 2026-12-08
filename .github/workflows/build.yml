@@ -74,6 +74,15 @@ jobs:
           Write-Host "版本号：$ver"
           Get-ChildItem dist/*.exe | Select-Object Name, Length
 
+      # 安装器脚本（installer/baozi.iss）的编译校验：每次 push/PR 都过一遍
+      # ISCC，iss 里写错常量、任务名拼错这类问题在这里就暴露，不用等发版。
+      # -Check 只校验编译不产出工件——安装包由 release.yml 打 tag 时生成。
+      - name: 编译安装器脚本（校验）
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          pwsh tools/build-installer.ps1 -Check
+
       - uses: actions/upload-artifact@v4
         with:
           name: baozi-windows-amd64

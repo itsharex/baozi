@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"baozi/internal/code"
 )
 
 // 断点续传：下载走 http.ServeContent，文件请求带 Range 必须回 206 + Content-Range。
@@ -137,16 +139,15 @@ func TestShareRoundTrip(t *testing.T) {
 		t.Fatalf("错误令牌应 404，实际 %d", bad.StatusCode)
 	}
 
-	// 大小写算不同的码：同一个地址只改大小写也必须 404。
-	// 访问码全由数字组成时翻转大小写不变，这种情况没有可测的变体，跳过。
+	// 短码只有小写：手输按了 Shift 不该被挡在门外，只改大小写要照样通过。
 	if flipped := flipCase(s.Token()); flipped != s.Token() {
-		caseBad, err := client.Get(strings.Replace(base, s.Token(), flipped, 1))
+		same, err := client.Get(strings.Replace(base, s.Token(), flipped, 1))
 		if err != nil {
 			t.Fatalf("GET 大小写变体: %v", err)
 		}
-		caseBad.Body.Close()
-		if caseBad.StatusCode != 404 {
-			t.Fatalf("只改大小写应 404（%q -> %q），实际 %d", s.Token(), flipped, caseBad.StatusCode)
+		same.Body.Close()
+		if same.StatusCode == 404 {
+			t.Fatalf("大小写不同应当照样通过（%q -> %q），实际 404", s.Token(), flipped)
 		}
 	}
 
@@ -376,10 +377,10 @@ func TestTokenRequired(t *testing.T) {
 	if s.checkToken("") || s.checkToken("x") {
 		t.Fatal("空/错误令牌不应通过")
 	}
-	// 区分大小写：换个大小写就是别的码，必须拒绝
+	// 大小写不敏感：短码只有小写，用户手输带了大写也要认
 	tok := s.Token()
-	if flipped := flipCase(tok); flipped != tok && s.checkToken(flipped) {
-		t.Fatalf("大小写不同不该通过：%q 被当成 %q", flipped, tok)
+	if flipped := flipCase(tok); flipped != tok && !s.checkToken(flipped) {
+		t.Fatalf("大小写不同应当照样通过：%q 被当成了别的码（真码 %q）", flipped, tok)
 	}
 	if !s.checkToken(tok) {
 		t.Fatalf("原样访问码应当通过：%q", tok)
@@ -416,16 +417,18 @@ func TestTokenShape(t *testing.T) {
 		t.Fatalf("访问码长度 = %d，期望 %d：%q", len([]rune(tok)), tokenLen, tok)
 	}
 	for _, r := range tok {
-		if !strings.ContainsRune(tokenAlphabet, r) {
+		if !strings.ContainsRune(code.Alphabet, r) {
 			t.Fatalf("字符 %q 不在允许的字符集里", r)
 		}
-		for _, bad := range "01lIoO5S2Z8B" {
+		// 0/o/O、1/l/I 这六个是手写/字体里最容易认错的，一个都不许有。
+		// （5/s、8/b 这类看字体，跨网短码一直用同一套，不为它们单独改字符集。）
+		for _, bad := range "01lIoO" {
 			if r == bad {
 				t.Fatalf("访问码里出现了易混淆字符 %q：%q", r, tok)
 			}
 		}
 	}
-	// 两次生成不该相同（4 位空间不大，但连着相同说明随机源有问题）
+	// 两次生成不该相同（6 位空间够大，连着相同说明随机源有问题）
 	other, err := Start("", 0)
 	if err != nil {
 		t.Fatal(err)

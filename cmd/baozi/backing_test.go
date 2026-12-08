@@ -178,3 +178,91 @@ func TestShiftPixOverlap(t *testing.T) {
 		}
 	}
 }
+
+// 实心（透明度关掉 / 拉到 0%）时，底图主体必须正好是那一块常量色 ——
+// frostImage 的 Tint alpha 到 255，磨砂图被盖满了，跟桌面长什么样无关。
+func TestSolidBackingFillsTint(t *testing.T) {
+	a := testBackingApp()
+	savedAlpha := glassTintAlpha
+	glassTintAlpha = 255
+	defer func() { glassTintAlpha = savedAlpha }()
+
+	const w, h = 600, 400
+	pw, ph := w+2*backingPad, h+2*backingPad
+	r := int(24 * 1.25)
+	pix := a.composeBacking(0, 0, pw, ph, r, backingPad, image.Rectangle{})
+	if pix == nil {
+		t.Fatal("实心时底图没烘出来")
+	}
+	// 取中心：离圆角和边框都远，覆盖率必为 1。
+	o := pix.PixOffset(pw/2, ph/2)
+	got := pix.Pix[o : o+4]
+	want := [4]uint8{247, 248, 252, 255}
+	if got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
+		t.Fatalf("实心底图中心应有 %v，实际 %v", want, got)
+	}
+	// 实心只是说玻璃不透，圆角该空的地方仍然要空着：快路径不能顺手把角填了。
+	if alphaBacking {
+		if a2 := pix.Pix[pix.PixOffset(1, 1)+3]; a2 != 0 {
+			t.Fatalf("左上角弧外应留透明（alpha 0），实际 %d", a2)
+		}
+	}
+}
+
+// 实心走的是"整行 copy"，半透明走逐像素采样。这条基准钉住"快一个量级"，
+// 免得以后有人把快路径改回去 —— 缩放时每帧都要烘一张，8ms 就是掉帧。
+func BenchmarkComposeBacking(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		alpha uint8
+	}{
+		{"实心", 255},
+		{"半透明", 158},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			a := testBackingApp()
+			savedAlpha := glassTintAlpha
+			glassTintAlpha = tc.alpha
+			defer func() { glassTintAlpha = savedAlpha }()
+			const w, h = 1200, 800
+			pw, ph := w+2*backingPad, h+2*backingPad
+			r := int(24 * 1.25)
+			// 复用同一张 dst：真实路径里 pane.bakeAt 也是把旧 pix 传进去重用，
+			// 这里不重新分配，否则测的是 image.NewRGBA 的分配 + 清零，不是合成本身。
+			a.pane.pix = image.NewRGBA(image.Rect(0, 0, pw, ph))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if a.composeBacking(0, 0, pw, ph, r, backingPad, image.Rectangle{}) == nil {
+					b.Fatal("底图没烘出来")
+				}
+			}
+		})
+	}
+}
+
+// 实心走的是"整行 copy"，平移也必须和整张重烘一致：平移只搬内容，
+// 搬完再补贴边那几条带 —— 两条路算出来的像素得一样，否则拖动时边上会积脏。
+func TestSolidBackingShiftMatchesFullRebake(t *testing.T) {
+	a := testBackingApp()
+	savedAlpha := glassTintAlpha
+	glassTintAlpha = 255
+	defer func() { glassTintAlpha = savedAlpha }()
+
+	cx, cy := 800, 600
+	w, h := 601, 401
+	pw, ph := w+2*backingPad, h+2*backingPad
+	r := int(24 * 1.25)
+
+	base := cloneRGBA(a.composeBacking(cx, cy, pw, ph, r, backingPad, image.Rectangle{}))
+	dx, dy := 16, 24
+	a.pane.pix = cloneRGBA(base)
+	shiftPix(a.pane.pix, dx, dy)
+	a.repaintBackingBands(cx+dx, cy+dy, pw, ph, r, r+4, dx, dy)
+	got := cloneRGBA(a.pane.pix)
+
+	a.pane.pix = nil
+	want := cloneRGBA(a.composeBacking(cx+dx, cy+dy, pw, ph, r, backingPad, image.Rectangle{}))
+	if maxDelta, bad := diffRGBA(got, want); maxDelta > 2 || bad > 0 {
+		t.Fatalf("实心平移与整张重烘不一致：最大通道差 %d，超阈值像素 %d", maxDelta, bad)
+	}
+}

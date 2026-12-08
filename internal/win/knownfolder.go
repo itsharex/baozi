@@ -49,11 +49,14 @@ type guid struct {
 // folderDescriptions 是 shell 存放"文件夹说明"的注册表位置（本地化名就在这）。
 const folderDescriptions = `SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FolderDescriptions\`
 
+// downloadsID 是 FOLDERID_Downloads：互传接收的默认落盘位置。
+const downloadsID = "{374DE290-123F-4565-9164-39C4925E467B}"
+
 // knownFolderIDs 是常用已知文件夹的 FOLDERID（字符串形式，用 CLSIDFromString 解析）。
 // 只挑本地化显示名会出现在地址栏根上的那些。
 var knownFolderIDs = []string{
 	"{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", // 桌面         Desktop
-	"{374DE290-123F-4565-9164-39C4925E467B}", // 下载         Downloads
+	downloadsID,                              // 下载         Downloads
 	"{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", // 文档         Documents
 	"{4BD8D571-6D19-48D3-BE97-422220080E43}", // 音乐         Music
 	"{33E28130-4E1E-4676-835A-98395C3BC3BB}", // 图片         Pictures
@@ -104,6 +107,9 @@ func buildKnownFolderMap() {
 	}
 	knownMap = m
 }
+
+// Downloads 返回「下载」文件夹的真实路径（目录被重定向过也对）。取不到返回空串。
+func Downloads() string { return knownFolderPath(downloadsID) }
 
 // KnownFolderTable 返回"显示名 → 真实路径"的映射（探针 / 排障用，返回副本）。
 func KnownFolderTable() map[string]string {

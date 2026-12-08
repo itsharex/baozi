@@ -25,6 +25,18 @@ func isUpdateNow(args []string) bool {
 	return false
 }
 
+// isUninstallFlag 认 --uninstall。单独拆出来是为了能不碰系统地测参数识别。
+func isUninstallFlag(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(args[0])) {
+	case "--uninstall", "-uninstall", "uninstall":
+		return true
+	}
+	return false
+}
+
 // handleUpdateFlag 是 `baozi.exe --update-now` 的实现：不起窗口，查一次、够新就直接装，
 // 装完本进程退出（脚本接着覆盖并重启）。
 //

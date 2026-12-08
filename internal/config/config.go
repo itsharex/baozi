@@ -94,9 +94,9 @@ const (
 	// DefaultShadowPct 是缺省的投影强度（百分比），对应黑度 ≈ 0.34。
 	DefaultShadowPct = 57
 	// DefaultDoubleCtrlIntervalMs 是两次 Ctrl 按下的缺省最大间隔（毫秒）。
-	// 200ms 比 400ms 更接近"顺手连按两下"的节奏：400ms 太宽，Ctrl+C 之后
-	// 隔了小半秒再按 Ctrl 会被误判成唤出。
-	DefaultDoubleCtrlIntervalMs = 200
+	// 50ms 只认"真正连按两下"：间隔宽了，Ctrl+C 之后隔一会儿再按 Ctrl
+	// 会被误判成唤出。手速慢的用户可在设置里调宽。
+	DefaultDoubleCtrlIntervalMs = 50
 )
 
 // PanelRadius 返回生效的圆角半径（DIP）；关掉返回 0，也就是直角。
@@ -230,6 +230,9 @@ type Share struct {
 	//
 	// 它只在建连时用一次：两端交换各自的 SDP，之后文件走 WebRTC 直连，不经过它。
 	Signal string `json:"signal"`
+	// RecvDir 是上次接收文件时选的落盘目录。只用来给目录选择框做默认值——
+	// 接收页面上不摆"保存位置"，点「开始接收」才问。
+	RecvDir string `json:"recvDir"`
 }
 
 // Hotkey 控制唤出方式。

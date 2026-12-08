@@ -6,6 +6,7 @@ dist/*
 *.exe~
 
 # 本地运行产物
+.workbuddy/
 *.log
 *.err
 *.out

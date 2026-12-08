@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"baozi/internal/config"
@@ -36,8 +37,22 @@ type shareWindow struct {
 	// pending 是"还没点开始共享"时先攒着的条目：先挑文件，再生成链接。
 	pending []share.Item
 
-	// tab 是当前那一页：0 = 局域网链接（原来那条路），1 = 跨网直传。
-	tab int
+	// mode 是顶层那一页：发出去 / 收进来（见 shareSend / shareRecv）。
+	// 原来这里是「局域网 / 跨网」两个页签——那是传输技术，不是用户要做的事。
+	mode int
+	// way 是发送方式：局域网链接（对方免安装）还是跨网直传（双方都装 Baozi）。
+	// 只在发送页、且没在跑的时候可选。
+	way int
+	// advOpen 是底部「高级」折叠：网卡、有效期、信令服务都是设一次就不动的
+	// 东西，默认收起，不跟二维码抢最上面的位置。
+	advOpen bool
+	// pick 是这一屏装的是哪种东西：文件 / 文件夹 / 一段文本，三选一。
+	// 三种混着发看着灵活，实际是两套逻辑压在同一个链接上（打包 zip 还是
+	// 当文本显示），对方打开时不知道该下载还是先看。
+	pick int
+	// copiedText / copiedAt 让复制按钮就地变「已复制」，1.5 秒后自己变回来。
+	copiedText string
+	copiedAt   time.Time
 	// net 是跨网那一半的状态机，见 share_p2p.go。
 	net *netShare
 	// signalInput 是信令地址输入框绑的值；loaded 保证只从配置里灌一次，
@@ -55,6 +70,9 @@ type shareWindow struct {
 	textDraft string
 
 	status string
+
+	// pickingDir 防连点：目录选择框是异步的，第二次点击别再弹一个。
+	pickingDir atomic.Bool
 }
 
 // ttlChoices 是链接有效期可选项，默认 1 小时。
@@ -238,6 +256,8 @@ func (s *shareWindow) stop() {
 	s.session = nil
 	s.qrURL = ""
 	s.qr = nil
+	// 条目已经进了那个会话，随它一起没了；这一屏回到"还没选东西"。
+	s.pick = pickNone
 	s.status = "已停止共享"
 }
 
@@ -287,111 +307,779 @@ func (s *shareWindow) view(c *ui.Context) {
 	})
 }
 
-// body 是窗口的全部内容（顶栏 + 页签 + 内容 + 底栏）。
+// ---- 顶层两页：发出去 / 收进来 ----
+
+// 用户打开这个窗口时想的是「我要把东西发出去」或者「我要收东西」，而不是
+// 「我要走局域网还是走跨网」——后者是传输技术，降级成发送页里的一行选择。
+const (
+	shareSend = iota
+	shareRecv
+)
+
+// ---- 发送方式 ----
+
+const (
+	// wayLAN：本机开一个临时 HTTP 服务，对方用浏览器打开链接就能下载，免安装。
+	wayLAN = iota
+	// wayP2P：WebRTC 打洞直连，两端都要跑 Baozi，靠 6 位短码配对。
+	wayP2P
+)
+
+// ---- 要发的东西：三种，互斥 ----
+
+const (
+	// pickNone：还没选，区块里只有三个入口和一句说明。
+	pickNone = iota
+	// pickFiles：一批文件（可多选）。
+	pickFiles
+	// pickFolders：一批文件夹（可多选，对方那里打包成 zip）。
+	pickFolders
+	// pickText：一段文本，直接显示在对方页面上。
+	pickText
+)
+
+// pickName 是这种东西的名字，用来拼提示语。
+func pickName(pick int) string {
+	switch pick {
+	case pickFiles:
+		return "文件"
+	case pickFolders:
+		return "文件夹"
+	case pickText:
+		return "文本"
+	}
+	return "东西"
+}
+
+// body 是窗口的全部内容：顶栏 + 分页 + 正文 + 高级 + 底栏。
+//
+// 全窗只有一条主线：上面选「发还是收」，中间那块随状态换内容，底下一条固定的
+// 操作栏。原来这里是两个页签（局域网 / 跨网），各自一整套按钮和文件列表——
+// 同一个「添加文件」在两个页签出现在两个不同位置，用户换页之后要重新学一遍。
 func (s *shareWindow) body(c *ui.Context, t *ui.Theme) {
+	s.ensureNet()
 	// 不带 DragWindow()：见 settings.go 同处的说明，拖动交给 subdrag.go。
 	ui.Row(c).Padding(20, 24, 12, 24).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).Gap(2).Children(func() {
 			ui.Text(c, "文件互传").FontSize(20).Bold()
-			if s.tab == 1 {
-				ui.Text(c, "跨网直连（WebRTC）：两端各跑一个 Baozi，用 6 位短码配对，文件不经过任何云盘中转").
-					FontSize(11).TextColor(t.TextMuted)
-			} else {
-				ui.Text(c, "局域网直连，不经过云端；生成一条带有效期的临时链接，到期自动失效").FontSize(11).TextColor(t.TextMuted)
-			}
+			ui.Text(c, s.hint()).FontSize(11).TextColor(t.TextMuted)
 		})
 		if ui.Button(c, "✕ 关闭").Clicked() {
-			s.win.Hide()
+			if s.win != nil {
+				s.win.Hide()
+			}
 			if s.glass != nil {
 				s.glass.hide()
 			}
 		}
 	})
 	ui.Row(c).Padding(0, 24).Children(func() {
-		ui.Tabs(c, &s.tab, "局域网链接", "跨网直传")
+		ui.Tabs(c, &s.mode, "发送", "接收")
 	})
 	ui.Divider(c)
 
 	ui.Scroll(c).Grow(1).Children(func() {
-		ui.Column(c).Padding(24, 24).Gap(18).Children(func() {
-			if s.tab == 1 {
-				s.p2pTab(c, t)
+		ui.Column(c).Padding(22, 20).Gap(16).Children(func() {
+			if s.mode == shareRecv {
+				s.recvPage(c, t)
 				return
 			}
-			s.bindRow(c, t)
-			s.ttlRow(c, t)
-			ui.Divider(c)
-			// 链接到点就自动停：这里先把会话收掉，界面立刻回到"未共享"。
-			if s.session != nil && s.session.Expired() {
-				s.stop()
-				s.status = "链接已到期，已自动停止共享"
-			}
-			if s.session == nil {
-				s.stoppedView(c, t)
-				return
-			}
-			s.activeView(c, t)
+			s.sendPage(c, t)
 		})
 	})
 
-	// 跨网这一页的按钮都在页面里自成一体（发送栏自带添加、接收栏自带开始），
-	// 底栏再摆一份只会让人犹豫点哪边，所以整条收掉。
-	// 但状态不能跟着一起收：底栏原本还兼职报"短码已复制""已取消""保存位置"，
-	// 收掉之后这些事就变成"点了没反应"。这里留一条只读的细状态线。
-	if s.tab == 1 {
-		if s.status != "" {
-			ui.Row(c).Padding(0, 24, 12, 24).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "·").FontSize(11).TextColor(t.TextMuted)
-				ui.Text(c, s.status).FontSize(11).TextColor(t.TextMuted).Grow(1)
-			})
+	s.advancedPanel(c, t)
+	ui.Divider(c)
+	s.footer(c, t)
+}
+
+// hint 是顶栏那行说明：只说当前这页/这一步在干什么，一句说完，不铺垫。
+// 跨网那条路有阶段，说明就跟着阶段走——"等对方"和"正在传"不该是同一句话。
+func (s *shareWindow) hint() string {
+	if sn := s.netStage(); sn.role != "" {
+		switch sn.stage {
+		case p2pWaiting:
+			if sn.role == "receiver" {
+				return "正在找这个短码：先在同一局域网里问，找不到再走跨网"
+			}
+			return "短码已生成，等对方输进来就开始直连"
+		case p2pLinking:
+			if sn.channel == "lan" {
+				return "局域网里找到了，正在取文件清单"
+			}
+			return "对方进来了，正在打洞建连"
+		case p2pTransfer:
+			if sn.channel == "lan" {
+				return "正在从局域网里那台机器上取，不经过任何服务器"
+			}
+			if sn.role == "receiver" {
+				return "正在直连接收"
+			}
+			return "正在直连发送"
+		case p2pDone:
+			return "这次传完了"
+		case p2pFailed:
+			return "这次没成，原因在下面"
 		}
+	}
+	switch {
+	case s.session != nil:
+		return "短码和链接都好了：浏览器打开链接能下，装了 Baozi 的输这 6 位码也能收"
+	case s.mode == shareRecv:
+		return "输对方的短码就行：先在局域网里找，找不到会自动改走跨网"
+	case s.way == wayP2P:
+		return "跨网直连：两端各跑一个 Baozi，用同一个 6 位短码配对，文件不经过云盘"
+	default:
+		return "局域网直连，不经过云端；浏览器打开链接能下，装了 Baozi 的输码也能收"
+	}
+}
+
+// sendPage 是发送页。三块内容长在同一个位置上：选东西 → 生成 → 正在分享。
+// 换状态只换这一块，不动窗口骨架：不新开区块，也不换页。
+func (s *shareWindow) sendPage(c *ui.Context, t *ui.Theme) {
+	if s.session != nil {
+		s.lanActive(c, t)
 		return
 	}
+	if sn := s.net.snapshot(); sn.role == "sender" && sn.stage != p2pIdle {
+		s.p2pFlow(c, t, sn)
+		return
+	}
+	s.sendIdle(c, t)
+}
 
-	// 底部一条就够：左边放"加东西"的入口，中间状态，右边主操作。
-	// 和主面板的底栏同构（Pane 也是底部一条），不再上下叠两层按钮。
-	ui.Divider(c)
-	ui.Row(c).Padding(10, 20).Gap(10).AlignItems(ui.Center).Children(func() {
-		// 加东西的入口一直在：先挑文件、再生成链接，是这个窗口的正常顺序。
-		if ui.Button(c, "添加文件").Clicked() {
-			go s.pickFiles()
-		}
-		if ui.Button(c, "添加文件夹").Clicked() {
-			go s.pickFolder()
-		}
-		ui.Text(c, s.status).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
-		// 跨网那条路的启停按钮在页面里，底栏只留"加东西"。
-		if s.tab == 1 {
-			return
-		}
-		switch {
-		case s.session == nil:
-			if ui.PrimaryButton(c, "生成链接").Clicked() {
-				if len(s.pending) == 0 && strings.TrimSpace(s.textDraft) == "" {
-					s.status = "先加文件，或者在下面写一段文本"
-					s.win.Update(func() {})
-				} else {
-					s.start()
-					s.win.Update(func() {})
-				}
+// sendIdle 是「还没开始发」：先定怎么发，再说发什么，主按钮固定在底栏。
+func (s *shareWindow) sendIdle(c *ui.Context, t *ui.Theme) {
+	s.wayPicker(c, t)
+	s.pickBlock(c, t)
+}
+
+// pickBlock 是「要发的东西」：三个入口并排，下面就是选中的那一种。
+//
+// 三个入口原本分在两处——「添加文件 / 添加文件夹」在底栏，「顺带发一段文本」
+// 在正文里当折叠项，等于把同一件事（发什么）拆成两个地方找。现在它们并排
+// 站在一起，就在标题下面，跟底栏的「生成链接」也没有关系了。
+func (s *shareWindow) pickBlock(c *ui.Context, t *ui.Theme) {
+	text := strings.TrimSpace(s.textDraft)
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "要发的东西").FontSize(14).Bold()
+			switch {
+			case s.pick == pickText && text != "":
+				ui.Text(c, fmt.Sprintf("%d 字", len([]rune(text)))).
+					FontSize(11).TextColor(t.TextMuted)
+			case len(s.pending) > 0:
+				ui.Text(c, fmt.Sprintf("%d 项 · %s", len(s.pending), humanSize(sumSize(s.pending)))).
+					FontSize(11).TextColor(t.TextMuted)
 			}
-		case s.session.Breached():
-			// 输错太多次被自动停掉：换一个访问码重开。
-			if ui.PrimaryButton(c, "重新生成链接").Clicked() {
-				s.stop()
-				s.start()
-				s.win.Update(func() {})
+		})
+		ui.Row(c).Gap(8).Children(func() {
+			if ui.Button(c, "添加文件").Clicked() {
+				go s.pickFiles()
+			}
+			if ui.Button(c, "添加文件夹").Clicked() {
+				go s.pickFolder()
+			}
+			if ui.Button(c, "发一段文本").Clicked() {
+				s.startText()
+			}
+		})
+
+		switch s.pick {
+		case pickText:
+			ui.TextArea(c, &s.textDraft).Height(96).FontSize(12).
+				Placeholder("贴一条命令、一个地址、一段口令…… 对方在页面里点一下就复制走了")
+		case pickFiles, pickFolders:
+			for _, it := range s.pending {
+				s.itemRow(c, t, it)
 			}
 		default:
-			if ui.Button(c, "停止共享").Clicked() {
-				s.stop()
-				s.win.Update(func() {})
-			}
+			ui.Text(c, "一次只发一种：挑几个文件、挑一个文件夹，或者发一段文本。").
+				FontSize(12).TextColor(t.TextMuted)
 		}
 	})
 }
 
-// ttlRow 是"链接有效期"的下拉：到期自动失效，不要常驻分享。
+// startText 切到「发一段文本」。和文件、文件夹互斥：原来攒的条目让位，
+// 并且明说是"移出去了"——不然用户会以为文本只是"顺带"的，文件照样发。
+func (s *shareWindow) startText() {
+	if s.pick == pickText {
+		return
+	}
+	n := len(s.pending)
+	s.pending = nil
+	s.pick = pickText
+	if n > 0 {
+		s.status = fmt.Sprintf("已换成发文本，原来那 %d 项移出去了", n)
+	} else {
+		s.status = ""
+	}
+	s.refresh()
+}
+
+// wayPicker 是「怎么发」：两张并排的卡片，一个图标一句话，选中的那张描强调色、
+// 垫一层淡淡同色底。
+//
+// 之前这里是一个分段条：字号 12、高 25、夹在文件清单和一行灰字之间，和旁边的
+// 「移除」按钮一个量级 —— 可它是整页最要紧的一处选择（直接决定对方要不要装
+// Baozi）。现在给它自己的标题、自己的图标、两倍多的点击面积，并挪到最上面：
+// 进窗口先回答「这次怎么发」，再往下才是发什么。
+func (s *shareWindow) wayPicker(c *ui.Context, t *ui.Theme) {
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "怎么发").FontSize(14).Bold()
+			ui.Text(c, "两种方式只差一件事：对方要不要装 Baozi").
+				FontSize(11).TextColor(t.TextMuted)
+		})
+		ui.Row(c).WidthPercent(100).Gap(10).Children(func() {
+			s.wayCard(c, t, wayLAN, glyphLan, "局域网", "对方免安装", "浏览器直接下")
+			s.wayCard(c, t, wayP2P, glyphWan, "跨网", "双方都装 Baozi", "打洞直连")
+		})
+		ui.Text(c, s.wayHint()).FontSize(11).TextColor(t.TextMuted)
+	})
+}
+
+// wayCard 是 wayPicker 里的一张卡。整张卡可点：卡片上没有一个单独的"选它"
+// 按钮，因为这一层就只有两个选项，点哪儿都是选它。
+//
+// 卡片都带 Shrink(1)：窄窗口（640）下两卡并排装不下时，让它们一起缩、
+// 副标题走省略号，而不是把右边那张顶出窗口外。
+func (s *shareWindow) wayCard(c *ui.Context, t *ui.Theme, w int, ic *ui.SVG, title, sub, note string) {
+	on := s.way == w
+	bg, border := t.Surface, ui.Transparent
+	iconBg, iconFg := t.Background, t.TextMuted
+	if on {
+		bg, border = t.Accent.Alpha(0.16), t.Accent.Alpha(0.55)
+		iconBg, iconFg = t.Accent, t.AccentText
+	}
+	row := ui.Row(c).Grow(1).Shrink(1).Height(64).Padding(11, 13).Gap(11).
+		AlignItems(ui.Center).Radius(12).Background(bg).
+		BorderWidth(1).BorderColor(border).
+		Cursor(ui.CursorPointer).
+		OnClick(func() {
+			if s.way == w {
+				return
+			}
+			s.way = w
+			s.status = ""
+			s.refresh()
+		})
+	// 悬停只给没选中的那张加一点点浅底：选中的那张已经被强调色标出来了，
+	// 再跟着鼠标变色反而会让人以为"点下去会取消选中"。
+	if !on && row.Hovered() {
+		row.Background(t.SurfaceHover)
+	}
+	row.Children(func() {
+		ui.Row(c).Width(36).Height(36).Shrink(0).Radius(10).Background(iconBg).
+			Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, ic).FontSize(18).TextColor(iconFg)
+		})
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(1).Children(func() {
+				ui.Text(c, title).FontSize(15).Bold().SingleLine()
+				if on {
+					ui.Text(c, "✓ 已选").FontSize(10).TextColor(t.Accent).Shrink(0)
+				}
+			})
+			ui.Text(c, sub+" · "+note).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		})
+	})
+}
+
+// wayHint 是当前发送方式的一句取舍说明。两种方式的真实差别只有一个：
+// 对方要不要在自己机器上装 Baozi。
+//
+// 卡片上已经写了各自的一句话，这行只补卡片放不下的那半句（zip 打包、
+// 打不通怎么办），不再重复"对方免安装""双方都装"。
+func (s *shareWindow) wayHint() string {
+	if s.way == wayP2P {
+		return "先打洞直连，打不通再经中继，文件不落任何服务器"
+	}
+	return "文件夹自动打包成 zip，浏览器打开链接就能下"
+}
+
+// recvPage 是接收页：只要一样东西——对方的短码。
+//
+// 码只有一个，通道不用选：Baozi 会先在同一局域网里找这个码（找到就直取，
+// 最快也不用任何服务器），找不到再走跨网。对方如果压根没装 Baozi、只发了
+// 一条局域网链接，那就用浏览器打开，不用来这页。
+//
+// 存哪儿也不在这页问：点「开始接收」的时候才弹目录选择（默认上次存过的
+// 那个）。页面上先摆一个存盘目录，用户就得先想"放哪、要不要改"，
+// 而他此刻只想着一件事——把对方报的那 6 位填进来。
+func (s *shareWindow) recvPage(c *ui.Context, t *ui.Theme) {
+	if sn := s.net.snapshot(); sn.role == "receiver" && sn.stage != p2pIdle {
+		s.p2pFlow(c, t, sn)
+		return
+	}
+	if s.net.joinCode != "" {
+		// 只留短码字符集里的，顺手转小写：手输容易带空格和大写。
+		if clean := share.NormalizeCode(s.net.joinCode); clean != s.net.joinCode {
+			s.net.joinCode = clean
+		}
+	}
+	typed := len(share.NormalizeCode(s.net.joinCode))
+
+	// 码是这页唯一的主角：给它一张自己的卡片，别让它在空白页面上飘着。
+	ui.Column(c).Background(t.Surface).Radius(10).Padding(18).Gap(10).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("对方的 %d 位短码", share.CodeLen)).
+				FontSize(12).TextColor(t.TextMuted).Grow(1)
+			// 差几位一目了然，省得对着输入框数。
+			if typed > 0 {
+				ui.Text(c, fmt.Sprintf("%d / %d", typed, share.CodeLen)).FontSize(11).
+					TextColor(t.TextMuted)
+			}
+		})
+		ui.TextInput(c, &s.net.joinCode).FontSize(24).SingleLine().Width(260).
+			Placeholder("k7m2xq")
+		ui.Text(c, "粘进来会自动清掉空格和用不上的字符，只认小写字母和 2-9").
+			FontSize(11).TextColor(t.TextMuted)
+	})
+	s.tip(c, t, "对方只发了局域网链接的话，用浏览器打开那条链接就行", true)
+}
+
+// lanActive 是已生成链接的样子：二维码和访问码占中心，文件清单降到下面。
+func (s *shareWindow) lanActive(c *ui.Context, t *ui.Theme) {
+	// 倒计时每秒重绘一次（c.After 只请求下一帧）。
+	c.After(time.Second)
+
+	url := s.session.URL()
+	if s.session.Breached() {
+		ui.Text(c, "短码连续输错太多次，共享已自动停止（防止被在线穷举）。"+
+			"底栏的「重新生成链接」会换一个新的短码。").FontSize(12).TextColor(t.Danger)
+	}
+	s.ensureQR(url)
+
+	ui.Row(c).Gap(20).AlignItems(ui.Start).Children(func() {
+		// 二维码在左、短码在右：多数人拿手机是扫的，先看见码。
+		if s.qr != nil {
+			ui.Column(c).Padding(8).Radius(10).Background(t.Surface).Children(func() {
+				ui.Image(c, s.qr).Size(140, 140)
+			})
+		}
+		ui.Column(c).Grow(1).Gap(8).Children(func() {
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "短码").FontSize(12).TextColor(t.TextMuted)
+				ui.Text(c, s.session.Token()).FontSize(28).Bold()
+				if ui.Button(c, s.copyLabel(c, s.session.Token(), "复制", "已复制")).Clicked() {
+					mygo.Clipboard.WriteText(s.session.Token())
+					s.status = "短码已复制"
+					s.markCopied(s.session.Token())
+					s.refresh()
+				}
+				ui.Text(c, fmt.Sprintf("%s 后失效（%s）",
+					remainText(s.session.Remaining()),
+					s.session.ExpiresAt().Format("15:04"))).
+					FontSize(11).TextColor(t.TextMuted).Grow(1).TextAlign(ui.End)
+			})
+			s.copyBox(c, t, url, "复制链接", "链接已复制")
+			s.tip(c, t, fmt.Sprintf("装了 Baozi 的一方输这 %d 位码直接收，别的设备扫码或开链接就能下", share.CodeLen), false)
+			s.tip(c, t, "只在同一局域网内打得开；对方只能下载，不能上传", true)
+		})
+	})
+
+	s.itemsBlock(c, t, "正在分享", "")
+}
+
+// copyBox 是「一条链接」的待遇：浅底框里放地址，复制按钮贴在右边，点完自己
+// 变「已复制」——反馈在手指旁边，而不是跑到窗口最底下去报一句。
+func (s *shareWindow) copyBox(c *ui.Context, t *ui.Theme, text, label, done string) {
+	copied := s.copiedText == text && time.Since(s.copiedAt) < 1500*time.Millisecond
+	if copied {
+		// 到点请求一帧，把按钮文字换回去。
+		c.After(1500*time.Millisecond - time.Since(s.copiedAt))
+	}
+	label2 := label
+	if copied {
+		label2 = done
+	}
+	ui.Row(c).AlignItems(ui.Center).Radius(8).Background(t.Surface).
+		Padding(3, 4, 3, 10).Children(func() {
+		ui.Text(c, text).FontSize(13).SingleLine().Grow(1)
+		if ui.Button(c, label2).Clicked() {
+			mygo.Clipboard.WriteText(text)
+			s.status = done
+			s.markCopied(text)
+			s.refresh()
+		}
+	})
+}
+
+// copyLabel 是复制按钮的文字：刚复制过就显示「已复制」，1.5 秒后自己变回来。
+// 顺带把那一帧请求上——不然没人来把文字换回去。
+func (s *shareWindow) copyLabel(c *ui.Context, text, base, done string) string {
+	if s.copiedText != text {
+		return base
+	}
+	left := 1500*time.Millisecond - time.Since(s.copiedAt)
+	if left <= 0 {
+		return base
+	}
+	c.After(left)
+	return done
+}
+
+// markCopied 记住刚才复制的是哪一条：按钮要就地变「已复制」，且只变那一条。
+func (s *shareWindow) markCopied(text string) {
+	s.copiedText = text
+	s.copiedAt = time.Now()
+}
+
+// tip 是一条小提示。次要（灰）和主要（正常色）分开：一条是「怎么做」，
+// 一条是「做不到什么」，性质不同，不该长成一个样子。
+func (s *shareWindow) tip(c *ui.Context, t *ui.Theme, text string, muted bool) {
+	color := t.Text
+	if muted {
+		color = t.TextMuted
+	}
+	ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "·").FontSize(12).TextColor(t.TextMuted)
+		ui.Text(c, text).FontSize(12).TextColor(color).Grow(1)
+	})
+}
+
+// advancedPanel 是底栏上方那块「高级」：网卡、有效期（局域网），或信令服务（跨网）。
+// 这三样都是设一次就不动的东西，平时收着，不跟二维码抢最上面的位置。
+func (s *shareWindow) advancedPanel(c *ui.Context, t *ui.Theme) {
+	if !s.advOpen {
+		return
+	}
+	ui.Divider(c)
+	ui.Column(c).Padding(12, 24, 12, 24).Gap(10).Children(func() {
+		if s.mode == shareSend && s.way == wayLAN {
+			s.bindRow(c, t)
+			s.ttlRow(c, t)
+			return
+		}
+		s.signalPanel(c, t)
+	})
+}
+
+// footer 是窗口底部那条固定操作栏：左边加东西，中间状态，右边主操作。
+// 加东西的入口只出现在发送页；接收页左边空着——存盘位置在点「开始接收」
+// 的时候问，这儿不摆第二个入口。
+func (s *shareWindow) footer(c *ui.Context, t *ui.Theme) {
+	ui.Row(c).Padding(9, 20).Gap(10).AlignItems(ui.Center).Children(func() {
+		// 左边不再摆「添加文件 / 添加文件夹」：它们和「发一段文本」一起
+		// 挪到「要发的东西」标题下面了，同一件事只有一个地方找。
+		//
+		// 状态一条线：颜色是结论（绿=在跑、红=出事了），文字是细节。
+		dot, dotColor := "●", t.TextMuted
+		switch {
+		case s.failed():
+			dotColor = t.Danger
+		case s.running():
+			dotColor = t.Accent
+		}
+		ui.Text(c, dot).FontSize(9).TextColor(dotColor)
+		ui.Text(c, s.statusLine()).FontSize(11).TextColor(t.TextMuted).Grow(1).SingleLine()
+
+		if s.advOpen {
+			if ui.Button(c, "高级 ▴").Clicked() {
+				s.advOpen = false
+				s.refresh()
+			}
+		} else if ui.Button(c, "高级 ▾").Clicked() {
+			s.advOpen = true
+			s.refresh()
+		}
+
+		s.footerAction(c, t)
+	})
+}
+
+// footerAction 是底栏右边那个主操作。每页任何时候只有一个，位置固定，
+// 这样「我现在该点哪里」永远不用找。
+func (s *shareWindow) footerAction(c *ui.Context, t *ui.Theme) {
+	// 收东西那一页
+	if s.mode == shareRecv {
+		if sn := s.net.snapshot(); sn.role == "receiver" {
+			switch sn.stage {
+			case p2pWaiting, p2pLinking, p2pTransfer:
+				if ui.Button(c, "取消").Clicked() {
+					s.cancelNet("已取消接收")
+				}
+				return
+			case p2pDone, p2pFailed:
+				if ui.PrimaryButton(c, "再来一次").Clicked() {
+					s.net.reset()
+					s.refresh()
+				}
+				return
+			}
+		}
+		// 短码没填够就不能点：点了也只会报一句"位不够"，不如让它灰着，
+		// 输入框那块的「3 / 6」会把差几位说清楚。
+		ready := share.Valid(share.NormalizeCode(s.net.joinCode))
+		btn := ui.PrimaryButton(c, "开始接收").Disabled(!ready)
+		if btn.Clicked() {
+			s.startRecvNow()
+		}
+		return
+	}
+
+	// 局域网链接已经在跑
+	if s.session != nil {
+		if s.session.Breached() {
+			if ui.PrimaryButton(c, "重新生成链接").Clicked() {
+				s.stop()
+				s.start()
+				s.refresh()
+			}
+			return
+		}
+		if ui.Button(c, "停止分享").Clicked() {
+			s.stop()
+			s.refresh()
+		}
+		return
+	}
+
+	// 跨网那条路已经在跑 / 刚跑完
+	if sn := s.net.snapshot(); sn.role == "sender" {
+		switch sn.stage {
+		case p2pWaiting, p2pLinking, p2pTransfer:
+			if ui.Button(c, "取消").Clicked() {
+				s.cancelNet("已取消发送")
+			}
+			return
+		case p2pDone, p2pFailed:
+			if ui.PrimaryButton(c, "再来一次").Clicked() {
+				s.net.reset()
+				s.refresh()
+			}
+			return
+		}
+	}
+
+	// 空闲：按当前发送方式起一条
+	if s.way == wayP2P {
+		if ui.PrimaryButton(c, "生成短码").Clicked() {
+			s.startSend()
+		}
+		return
+	}
+	if ui.PrimaryButton(c, "生成链接").Clicked() {
+		if len(s.pending) == 0 && strings.TrimSpace(s.textDraft) == "" {
+			s.status = "还没选要发的东西：点上面的「添加文件」「添加文件夹」或「发一段文本」"
+			s.refresh()
+			return
+		}
+		s.start()
+		s.refresh()
+	}
+}
+
+// startRecvNow 是「开始接收」全部的前置检查：码够不够、存哪儿。
+//
+// 目录每次都问一遍（默认上次那个），因为"文件落到哪"是这次的事，不能靠
+// 上次的决定；但也不在页面上常驻一个目录框——那样用户一进这页就得先
+// 处理「放哪」，而他此刻只想把码填进去。
+func (s *shareWindow) startRecvNow() {
+	code := share.NormalizeCode(s.net.joinCode)
+	if !share.Valid(code) {
+		s.status = fmt.Sprintf("短码是 %d 位，现在填了 %d 位", share.CodeLen, len(code))
+		s.refresh()
+		return
+	}
+	// 连点两下别弹出两个目录框。
+	if !s.pickingDir.CompareAndSwap(false, true) {
+		return
+	}
+	go s.pickDirThenRecv()
+}
+
+// cancelNet 收掉跨网那条路，并把话说明白。
+func (s *shareWindow) cancelNet(what string) {
+	s.net.stop()
+	s.net.reset()
+	s.status = what
+	s.refresh()
+}
+
+// statusLine 是底栏那行状态。用户还没做什么的时候，它得说明「下一步点哪」；
+// 做过了就报刚才那件事的结果（细节在正文里，这里只给一句结论）。
+func (s *shareWindow) statusLine() string {
+	if s.status != "" {
+		return s.status
+	}
+	if sn := s.netStage(); sn.role != "" {
+		// 阶段细节在正文里（spinner 那行），这里只留一个短标签，别复述。
+		switch sn.stage {
+		case p2pWaiting:
+			if sn.role == "receiver" && sn.channel == "" {
+				return "正在局域网里找"
+			}
+			return "等待对方"
+		case p2pLinking:
+			return "正在建连"
+		case p2pTransfer:
+			return "正在传输"
+		case p2pDone:
+			return "已结束"
+		case p2pFailed:
+			return "中断了，原因见上面"
+		}
+	}
+	switch {
+	case s.mode == shareRecv:
+		if s.net == nil || !share.Valid(share.NormalizeCode(s.net.joinCode)) {
+			return "把对方给的 6 位短码填进来，就能开始接收"
+		}
+		return "就绪，点「开始接收」"
+	case s.session != nil:
+		return "分享中"
+	case s.way == wayP2P:
+		return "就绪，点「生成短码」开始配对"
+	default:
+		return "就绪，点「生成链接」开始分享"
+	}
+}
+
+// netStage 是跨网那半边的当前截面；没建过状态机就返回空的（role 为空）。
+func (s *shareWindow) netStage() netSnap {
+	if s.net == nil {
+		return netSnap{}
+	}
+	return s.net.snapshot()
+}
+
+// running 说明现在是不是有一件事正在进行（链接生成了，或者直连已经起来）。
+func (s *shareWindow) running() bool {
+	if s.session != nil {
+		return true
+	}
+	return s.senderActive() || s.receiverActive()
+}
+
+func (s *shareWindow) senderActive() bool {
+	if s.net == nil {
+		return false
+	}
+	sn := s.net.snapshot()
+	if sn.role != "sender" {
+		return false
+	}
+	switch sn.stage {
+	case p2pWaiting, p2pLinking, p2pTransfer:
+		return true
+	}
+	return false
+}
+
+func (s *shareWindow) receiverActive() bool {
+	if s.net == nil {
+		return false
+	}
+	sn := s.net.snapshot()
+	if sn.role != "receiver" {
+		return false
+	}
+	switch sn.stage {
+	case p2pWaiting, p2pLinking, p2pTransfer:
+		return true
+	}
+	return false
+}
+
+// failed 说明刚才那件事是失败结束的：竖红点，别让用户以为还在跑。
+func (s *shareWindow) failed() bool {
+	if s.session != nil && s.session.Breached() {
+		return true
+	}
+	if s.net != nil && s.net.snapshot().stage == p2pFailed {
+		return true
+	}
+	return false
+}
+
+// ensureNet 拿到跨网那一半的状态机（第一次用时建）。
+// 两页都要读它（接收页也要），所以统一在这里保证非空。
+func (s *shareWindow) ensureNet() *netShare {
+	if s.net == nil {
+		s.net = &netShare{win: s}
+	}
+	return s.net
+}
+
+// ensureQR 只在地址真的变了的时候重画二维码；按 256 出图再缩到 140，边上不糊。
+func (s *shareWindow) ensureQR(url string) {
+	if s.qrURL == url {
+		return
+	}
+	png, err := qrcode.Encode(url, qrcode.Medium, 256)
+	if err != nil {
+		return
+	}
+	bm, err := ui.DecodeBitmap(png)
+	if err != nil {
+		return
+	}
+	s.qr, s.qrURL = bm, url
+}
+
+// refresh 请求重绘。测试里直接构造的窗口没有 *mygo.Window，那时什么都没得刷。
+func (s *shareWindow) refresh() {
+	if s.win != nil {
+		s.win.Update(func() {})
+	}
+}
+
+// itemsBlock 是「正在分享」这一块：标题 + 数量体积 + 一堆条目。
+// 链接已经在跑的时候还能往里加东西，所以标题下面带两个添加入口——
+// 空闲态的那三个入口在 pickBlock 里，两个地方的分工不同。
+func (s *shareWindow) itemsBlock(c *ui.Context, t *ui.Theme, title, empty string) {
+	items := s.list()
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, title).FontSize(14).Bold()
+			if len(items) > 0 {
+				ui.Text(c, fmt.Sprintf("%d 项 · %s", len(items), humanSize(sumSize(items)))).
+					FontSize(11).TextColor(t.TextMuted)
+			}
+		})
+		ui.Row(c).Gap(8).Children(func() {
+			if ui.Button(c, "添加文件").Clicked() {
+				go s.pickFiles()
+			}
+			if ui.Button(c, "添加文件夹").Clicked() {
+				go s.pickFolder()
+			}
+		})
+		if len(items) == 0 {
+			if empty != "" {
+				ui.Text(c, empty).FontSize(12).TextColor(t.TextMuted)
+			}
+			return
+		}
+		for _, it := range items {
+			s.itemRow(c, t, it)
+		}
+	})
+}
+
+// itemRow 是一个条目：名字一行，类型和体积一行，右边一个移除。
+func (s *shareWindow) itemRow(c *ui.Context, t *ui.Theme, it share.Item) {
+	path, name, size, dir := it.Path, it.Name, it.Size, it.Dir
+	kind := "文件"
+	if dir {
+		kind = "文件夹"
+	}
+	ui.Row(c).Padding(8, 12).Gap(12).AlignItems(ui.Center).Radius(10).
+		Background(t.Surface).Children(func() {
+		ui.Column(c).Grow(1).Gap(2).Children(func() {
+			ui.Text(c, name).FontSize(13).SingleLine()
+			ui.Text(c, kind+" · "+humanSize(size)).FontSize(11).TextColor(t.TextMuted)
+		})
+		if ui.Button(c, "移除").Clicked() {
+			s.remove(path)
+			s.refresh()
+		}
+	})
+}
+
+// ttlRow 是「链接有效期」的下拉：到期自动失效，不要常驻分享。
 func (s *shareWindow) ttlRow(c *ui.Context, t *ui.Theme) {
 	labels := make([]string, 0, len(ttlChoices))
 	for _, ch := range ttlChoices {
@@ -400,9 +1088,9 @@ func (s *shareWindow) ttlRow(c *ui.Context, t *ui.Theme) {
 	cur := ttlLabel(s.ttlMinutes())
 	sel := cur
 	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "链接有效期").FontSize(12).TextColor(t.TextMuted).Width(80)
-		ui.Select(c, &sel, labels).Width(360)
-		ui.Text(c, "到期自动失效；默认 1 小时").FontSize(11).TextColor(t.TextMuted)
+		ui.Text(c, "链接有效期").FontSize(12).TextColor(t.TextMuted).Width(72)
+		ui.Select(c, &sel, labels).Width(300)
+		ui.Text(c, "到期自动失效").FontSize(11).TextColor(t.TextMuted)
 	})
 	if sel != cur {
 		for _, ch := range ttlChoices {
@@ -418,14 +1106,14 @@ func (s *shareWindow) ttlRow(c *ui.Context, t *ui.Theme) {
 				} else {
 					s.status = "有效期已设为 " + ch.Label
 				}
-				s.win.Update(func() {})
+				s.refresh()
 				break
 			}
 		}
 	}
 }
 
-// bindRow 是"绑哪块网卡"的下拉。默认全部网卡；机器上有 VMware / MuMu 这类
+// bindRow 是「绑哪块网卡」的下拉。默认全部网卡；机器上有 VMware / MuMu 这类
 // 虚拟网卡时，自动挑 IP 可能挑错，这里手动固定成真正联网的那块。
 func (s *shareWindow) bindRow(c *ui.Context, t *ui.Theme) {
 	if len(s.labels) == 0 {
@@ -439,13 +1127,12 @@ func (s *shareWindow) bindRow(c *ui.Context, t *ui.Theme) {
 	}
 	sel := cur
 	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "绑定网卡").FontSize(12).TextColor(t.TextMuted).Width(80)
-		ui.Select(c, &sel, s.labels).Width(360)
+		ui.Text(c, "绑定网卡").FontSize(12).TextColor(t.TextMuted).Width(72)
+		ui.Select(c, &sel, s.labels).Width(300)
 		if ui.Button(c, "刷新").Clicked() {
 			s.labels, s.values = bindOptions()
-			s.win.Update(func() {})
+			s.refresh()
 		}
-		ui.Text(c, "默认全部网卡，换网卡会重新生成访问码").FontSize(11).TextColor(t.TextMuted)
 	})
 	if sel != cur {
 		for i, l := range s.labels {
@@ -455,18 +1142,6 @@ func (s *shareWindow) bindRow(c *ui.Context, t *ui.Theme) {
 			}
 		}
 	}
-}
-
-func (s *shareWindow) stoppedView(c *ui.Context, t *ui.Theme) {
-	ui.Text(c, "还没有生成分享链接。").FontSize(14)
-	ui.Text(c, "先把要分享的文件或文件夹加进来（也可以只写一段文本），再点下面的「生成链接」。"+
-		"链接有效期按上面选的（默认 1 小时），到点自动失效；对方打开就直接下载，文件夹会打包成 zip。").
-		FontSize(12).TextColor(t.TextMuted)
-	s.itemsView(c, t, "待分享")
-	// 只想递一句话的时候，一条链接比"存成 txt 让对方去找文件"直接得多。
-	ui.Text(c, "顺带发一段文本（可以不填）").FontSize(12).TextColor(t.TextMuted)
-	ui.TextArea(c, &s.textDraft).Height(72).FontSize(12).
-		Placeholder("贴一条命令、一个地址、一段口令…… 对方页面里点一下就复制走了")
 }
 
 // remainText 把剩余时间写成 12:34 / 45 秒 这种样子。
@@ -481,98 +1156,6 @@ func remainText(d time.Duration) string {
 	return fmt.Sprintf("%d:%02d", sec/60, sec%60)
 }
 
-func (s *shareWindow) activeView(c *ui.Context, t *ui.Theme) {
-	url := s.session.URL()
-
-	// 倒计时需要每秒重绘一次（c.After 只请求下一帧）。
-	c.After(time.Second)
-
-	if s.session.Breached() {
-		ui.Text(c, "访问码连续输错太多次，共享已自动停止（防止被在线穷举）。"+
-			"点下面的「重新开始共享」会换一个新的访问码。").FontSize(12).TextColor(t.Danger)
-	}
-
-	// 二维码（只在地址变化时重新生成）
-	if s.qrURL != url {
-		png, err := qrcode.Encode(url, qrcode.Medium, 256)
-		if err == nil {
-			if bm, err := ui.DecodeBitmap(png); err == nil {
-				s.qr, s.qrURL = bm, url
-			}
-		}
-	}
-
-	// 访问码 / 链接在左，二维码在右。上下排的话光二维码就占 180px，
-	// 窗口一缩到最小高度它先被裁掉一半，看着像界面坏了。
-	ui.Row(c).Gap(18).AlignItems(ui.Start).Children(func() {
-		ui.Column(c).Grow(1).Gap(10).Children(func() {
-			// 4 位访问码单独大字显示：手敲进手机比抄 URL 快。
-			ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "访问码").FontSize(12).TextColor(t.TextMuted)
-				ui.Text(c, s.session.Token()).FontSize(28).Bold()
-				ui.Text(c, "4 位，区分大小写").FontSize(11).TextColor(t.TextMuted)
-				if ui.Button(c, "复制访问码").Clicked() {
-					mygo.Clipboard.WriteText(s.session.Token())
-					s.status = "访问码已复制"
-				}
-			})
-
-			// 地址 + 复制
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, url).FontSize(15).SingleLine().Grow(1)
-				if ui.Button(c, "复制链接").Clicked() {
-					mygo.Clipboard.WriteText(url)
-					s.status = "链接已复制"
-				}
-			})
-
-			ui.Text(c, "手机扫码，或把链接发给对方").FontSize(11).TextColor(t.TextMuted)
-			ui.Text(c, "同一局域网内才打得开；对方只能下载，不能上传").FontSize(11).TextColor(t.TextMuted)
-			// 有效期：默认 1 小时，到点这条链接就彻底打不开了。
-			ui.Text(c, fmt.Sprintf("到期：%s（还剩 %s）",
-				s.session.ExpiresAt().Format("15:04"), remainText(s.session.Remaining()))).
-				FontSize(11).TextColor(t.TextMuted)
-		})
-		if s.qr != nil {
-			ui.Image(c, s.qr).Size(150, 150)
-		}
-	})
-
-	s.itemsView(c, t, "正在分享")
-	if text := s.session.Text(); text != "" {
-		ui.Text(c, fmt.Sprintf("还带了一段文本（%d 个字符），对方页面里能直接复制", len([]rune(text)))).
-			FontSize(12).TextColor(t.TextMuted)
-	}
-}
-
-// itemsView 是"要分享的东西"这一块：没开始共享时显示候选，开始后显示正在分享的。
-func (s *shareWindow) itemsView(c *ui.Context, t *ui.Theme, title string) {
-	items := s.list()
-	ui.Column(c).Gap(8).Children(func() {
-		ui.Text(c, title).FontSize(14).Bold()
-		if len(items) == 0 {
-			ui.Text(c, "还没有文件。点下面的「添加文件 / 添加文件夹」，或直接把路径粘进搜索框后选中分享。").FontSize(12).TextColor(t.TextMuted)
-		}
-		for _, it := range items {
-			itemPath, itemName, itemSize, itemDir := it.Path, it.Name, it.Size, it.Dir
-			ui.Row(c).Padding(8, 12).Gap(12).AlignItems(ui.Center).Radius(10).Background(t.Surface).Children(func() {
-				label := "文件"
-				if itemDir {
-					label = "文件夹"
-				}
-				ui.Column(c).Grow(1).Gap(2).Children(func() {
-					ui.Text(c, itemName).FontSize(13).SingleLine()
-					ui.Text(c, fmt.Sprintf("%s · %s", label, humanSize(itemSize))).FontSize(11).TextColor(t.TextMuted)
-				})
-				if ui.Button(c, "移除").Clicked() {
-					s.remove(itemPath)
-					s.win.Update(func() {})
-				}
-			})
-		}
-	})
-}
-
 func (s *shareWindow) pickFiles() {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Parent:   s.win,
@@ -583,7 +1166,7 @@ func (s *shareWindow) pickFiles() {
 		log.Printf("选择文件: %v", err)
 		return
 	}
-	s.add(paths)
+	s.add(pickFiles, paths)
 }
 
 func (s *shareWindow) pickFolder() {
@@ -596,17 +1179,20 @@ func (s *shareWindow) pickFolder() {
 		log.Printf("选择文件夹: %v", err)
 		return
 	}
-	s.add(paths)
+	s.add(pickFolders, paths)
 }
 
-func (s *shareWindow) add(paths []string) {
+// add 把挑中的条目加进候选表。kind 是这次挑的是文件还是文件夹：
+// 和当前那批不一样就先清场（三种东西互斥，见 pickNone 那段），
+// 清场后明说"原来的 N 项移出去了"，别让它们静悄悄消失。
+func (s *shareWindow) add(kind int, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
 	items := share.ItemOf(paths...)
 	if len(items) == 0 {
 		s.status = "没有可分享的文件（路径不存在？）"
-		s.win.Update(func() {})
+		s.refresh()
 		return
 	}
 	if s.session != nil {
@@ -616,9 +1202,22 @@ func (s *shareWindow) add(paths []string) {
 		} else {
 			s.status = fmt.Sprintf("已添加 %d 项", len(added))
 		}
-		s.win.Update(func() {})
+		s.refresh()
 		return
 	}
+
+	// 换了一种东西：清场，再落新的。
+	dropped, droppedText := 0, false
+	if s.pick != kind {
+		dropped = len(s.pending)
+		s.pending = nil
+		if s.pick == pickText && strings.TrimSpace(s.textDraft) != "" {
+			droppedText = true
+			s.textDraft = ""
+		}
+		s.pick = kind
+	}
+
 	added := 0
 	for _, it := range items {
 		dup := false
@@ -634,12 +1233,17 @@ func (s *shareWindow) add(paths []string) {
 		s.pending = append(s.pending, it)
 		added++
 	}
-	if added == 0 {
+	switch {
+	case dropped > 0:
+		s.status = fmt.Sprintf("已换成发%s，原来那 %d 项移出去了", pickName(kind), dropped)
+	case droppedText:
+		s.status = fmt.Sprintf("已换成发%s，那段文本清掉了", pickName(kind))
+	case added == 0:
 		s.status = "没有新增（可能已在列表里）"
-	} else {
+	default:
 		s.status = fmt.Sprintf("已添加 %d 项，点「生成链接」开始分享", added)
 	}
-	s.win.Update(func() {})
+	s.refresh()
 }
 
 // remove 从列表里去掉一项（还没开始共享时就是从候选里挑掉）。
@@ -655,6 +1259,10 @@ func (s *shareWindow) remove(path string) {
 		}
 	}
 	s.pending = kept
+	if len(s.pending) == 0 {
+		// 最后一项也移走了：这一屏回到"还没选东西"，别留一个空的文件区。
+		s.pick = pickNone
+	}
 }
 
 func humanSize(n int64) string {

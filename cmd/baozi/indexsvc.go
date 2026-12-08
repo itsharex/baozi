@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -211,6 +212,20 @@ func (a *application) runIndexService(flag string) error {
 	params := windows.StringToUTF16Ptr(args)
 	if err := windows.ShellExecute(0, verb, file, params, nil, 0); err != nil {
 		return fmt.Errorf("提权启动失败: %w", err)
+	}
+	return nil
+}
+
+// runUninstallCommand 同步跑 `baozi-index.exe --uninstall`，把输出收回来。
+// 给 uninstallcli.go（`--uninstall` 无人值守路径）用：那个进程要么由提权的
+// 安装器拉起（继承管理员令牌，cmdUninstall 直接成功、不弹 UAC），
+// 要么是普通进程（连不上服务管理器会报错，错误返回给调用方记日志）。
+func runUninstallCommand(exe string) error {
+	cmd := exec.Command(exe, "--uninstall")
+	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
