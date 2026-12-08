@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -692,6 +693,44 @@ func TestContextMenuHasOpenFolder(t *testing.T) {
 		t.Fatalf("右键菜单里没有「打开所在文件夹」，实际菜单：%v", menu)
 	}
 	// 只确认在菜单里，不真的选它：那会去壳里开资源管理器。
+}
+
+// 右键菜单的底板必须是不透明的。
+//
+// 面板在玻璃底那一路上把 Theme.Background 设成了真透明（圆角裁掉的四个角要露桌面），
+// 菜单如果照着它填色，弹出来就是一块"玻璃菜单"：底下那行结果的选中底色、列表的
+// 分隔线全压在菜单项上——第一项看起来像是被高亮了，其实是被选中的那行透上来的。
+func TestContextMenuIsOpaque(t *testing.T) {
+	a := testApp(t)
+	a.frost = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 32, 32)))
+	a.query = "arch"
+	a.results = []search.Result{{
+		Path: `D:\work\baozi\docs\architecture.md`, Name: "architecture.md",
+		Kind: search.KindFile, Hint: `D:\work\baozi\docs`,
+	}}
+	a.chosen = 0
+	stubAllIcons(a)
+	tr := ui.NewTester(a.view, panelWidth, panelHeight)
+	tr.Frame()
+
+	if err := tr.RightClick("architecture.md"); err != nil {
+		t.Fatalf("右键结果行：%v", err)
+	}
+	tr.Frame()
+	tr.Frame()
+
+	row, ok := tr.Find("拷贝路径")
+	if !ok {
+		t.Fatal("右键菜单里没有「拷贝路径」")
+	}
+	// 取这一行最右边的空白：那里只有菜单底板（行自己的底色是透明的）。
+	// 底板一旦透光，透上来的就是底下那行 16% 的选中底色，alpha 小于 255。
+	img := tr.Image()
+	c := img.RGBAAt(int(row.X+row.W-3), int(row.Y+row.H/2))
+	if c.A != 255 {
+		t.Fatalf("菜单底板是透明的（alpha=%d）：底下的结果行会整个透上来", c.A)
+	}
+	dumpPreview(t, tr)
 }
 
 // 命令类结果没有真实路径，那一项要灰着不能点。

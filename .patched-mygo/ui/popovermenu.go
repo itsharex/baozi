@@ -960,7 +960,7 @@ func (rt *engine) drawMenu(e *node, build func(m *Menu)) {
 	refs := map[uint64]menuRef{}
 	style := func(panel *node, width float32) {
 		panel.widget = "PopoverMenu"
-		panel.MinWidth(t.Space(45)).Padding(t.Space(1)).Radius(t.Radius+2).Background(t.Background).Border(1, t.Border)
+		panel.MinWidth(t.Space(45)).Padding(t.Space(1)).Radius(t.Radius+2).Background(menuFill(t)).Border(1, t.Border)
 		panel.Shadow(0, 6, 20, 0, RGBA(0, 0, 0, 0.18))
 		if width > 0 {
 			panel.MaxWidth(max(width, t.Space(45)))
@@ -1061,6 +1061,21 @@ func menuGap(panel *node, at, self Anchor, gap float32) {
 	case ax == 0 && sx == 1:
 		panel.Margin(0, gap, 0, 0)
 	}
+}
+
+// menuFill returns what a menu's panel fills with: the theme's Background,
+// or its Surface where that is see-through. A window that clears itself with
+// a transparent Background, as one rounding its corners does, would otherwise
+// let what is under a menu show through its items: a selected row's highlight,
+// a list's separators, a picture.
+func menuFill(t *Theme) Color {
+	if t.Background.A >= 255 {
+		return t.Background
+	}
+	if t.Surface.A >= 255 {
+		return t.Surface
+	}
+	return t.Background
 }
 
 // drawnChoice does what item it, chosen from the drawn menu d that build
