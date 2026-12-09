@@ -68,6 +68,12 @@ type settingsWindow struct {
 	includeHidden bool
 	rescanMinutes float64
 
+	// 索引服务的 SCM 状态：查一次要连服务管理器（一次 RPC），别每帧都问。
+	// 缓存两秒，对一句说明文字来说绰绰有余。
+	svcCheckedAt time.Time
+	svcInstalled bool
+	svcRunning   bool
+
 	// 文件对话框跟随：总开关 + 每一种目录来源各一个勾选
 	followOn    bool
 	srcExplorer bool
@@ -534,7 +540,9 @@ func (s *settingsWindow) hotkeySection(c *ui.Context, t *ui.Theme) {
 		ui.Checkbox(c, &s.doubleCtrl, "双击 Ctrl 唤出面板")
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "两次 Ctrl 的最大间隔（毫秒）").FontSize(12).TextColor(t.TextMuted)
-			ui.NumberInput(c, &s.interval, 50, 900, 50).Width(120)
+			// 下限 100：50ms 那档实测只有"真正的连击"能命中，手速正常的人大半
+			// 次数打不开面板，留着只会让人以为坏了。
+			ui.NumberInput(c, &s.interval, 100, 900, 50).Width(120)
 			ui.Text(c, fmt.Sprintf("%.0f ms", s.interval)).FontSize(12).TextColor(t.TextMuted)
 		})
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
@@ -620,12 +628,8 @@ func (s *settingsWindow) indexSection(c *ui.Context, t *ui.Theme) {
 		// 索引服务：直接读 NTFS 的 USN Journal，比目录扫描快一个量级，代价是要装一个服务。
 		ui.Divider(c)
 		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-			state := "未安装（用目录扫描，普通权限即可）"
-			if s.app.serviceAlive() {
-				state = "运行中（USN 增量维护，主程序无需管理员权限）"
-			} else if indexServiceInstalled() {
-				state = "已安装但未运行"
-			}
+			installed, running := s.indexServiceState()
+			state := indexServiceStateText(s.app.serviceAlive(), running, installed)
 			ui.Text(c, "快速索引服务："+state).FontSize(12).TextColor(t.TextMuted)
 		})
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
@@ -645,6 +649,34 @@ func (s *settingsWindow) indexSection(c *ui.Context, t *ui.Theme) {
 			}
 		})
 	})
+}
+
+// indexServiceState 带缓存地问 SCM：这段只是页面上一句说明，不值得每帧一次 RPC。
+func (s *settingsWindow) indexServiceState() (installed, running bool) {
+	if time.Since(s.svcCheckedAt) < 2*time.Second {
+		return s.svcInstalled, s.svcRunning
+	}
+	s.svcInstalled, s.svcRunning = indexServiceInfo()
+	s.svcCheckedAt = time.Now()
+	return s.svcInstalled, s.svcRunning
+}
+
+// indexServiceStateText 把「心跳新不新 / 服务进程在不在」翻成一句人话。
+//
+// 三个状态是递进的，别合并：装上但没启动＝配置问题（勾了选项却没生效）；
+// 启动了但没心跳＝它正在建首轮索引（2M 个文件十几秒到几十秒），过一会儿自己会好。
+// 把后一种也说成"已安装但未运行"，用户就只能怀疑自己装错了。
+func indexServiceStateText(alive, running, installed bool) string {
+	switch {
+	case alive:
+		return "运行中（USN 增量维护，主程序无需管理员权限）"
+	case running:
+		return "已启动，正在建首轮索引（把它跑完就转「运行中」）"
+	case installed:
+		return "已安装但未运行"
+	default:
+		return "未安装（用目录扫描，普通权限即可）"
+	}
 }
 
 // aboutSection 是「关于」页：版本、GitHub 地址、更新状态。

@@ -11,10 +11,14 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
 	"baozi/internal/index"
 )
+
+// serviceName 是索引服务在 SCM 里的名字，与 cmd/baozi-index 的 serviceName 一致。
+const serviceName = "BaoziIndex"
 
 // 索引服务（baozi-index.exe）以 SYSTEM 跑，只有它能打开卷句柄读 USN Journal。
 // 它每建完一轮索引就写一份快照（index.bin 或 index-<时间戳>.bin），并且每分钟写一次心跳。
@@ -184,19 +188,40 @@ func indexServiceExe() (string, error) {
 	return p, nil
 }
 
-// indexServiceInstalled 查服务是否注册过（普通用户也能查，不需要提权）。
-func indexServiceInstalled() bool {
+// indexServiceInfo 一次性问出 SCM 的两件事：服务注册过没有、进程此刻在不在。
+// 普通用户也能查，不需要提权。
+//
+// 为什么要分开问：心跳（serviceAlive）只说明"索引在动"。服务刚起来的那几十秒
+// 正在建首轮索引，一条增量都还没走完，心跳文件根本还没写 —— 这时候「已安装
+// 但未运行」是句假话，用户装完第一眼看到的就是它。
+func indexServiceInfo() (installed, running bool) {
 	m, err := mgr.Connect()
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer m.Disconnect()
-	s, err := m.OpenService("BaoziIndex")
+	s, err := m.OpenService(serviceName)
 	if err != nil {
-		return false
+		return false, false
 	}
-	s.Close()
-	return true
+	defer s.Close()
+	st, err := s.Query()
+	if err != nil {
+		return true, false
+	}
+	return true, st.State == svc.Running || st.State == svc.StartPending
+}
+
+// indexServiceInstalled 查服务是否注册过。
+func indexServiceInstalled() bool {
+	installed, _ := indexServiceInfo()
+	return installed
+}
+
+// indexServiceRunning 查服务进程此刻是否在跑（不管心跳新不新）。
+func indexServiceRunning() bool {
+	_, running := indexServiceInfo()
+	return running
 }
 
 // runIndexService 以管理员身份拉起 baozi-index.exe 做安装/卸载。

@@ -48,8 +48,12 @@ const (
 	vkMenu     = 0x12
 	vkLWin     = 0x5B
 	vkRWin     = 0x5C
+	vkLShift   = 0xA0
+	vkRShift   = 0xA1
 	vkLControl = 0xA2
 	vkRControl = 0xA3
+	vkLMenu    = 0xA4
+	vkRMenu    = 0xA5
 )
 
 // KBDLLHOOKSTRUCT 与 Win32 定义一致。
@@ -78,6 +82,10 @@ var (
 
 	lastCtrlUp time.Time
 	armed      bool
+	// dirty：这一按 Ctrl 期间还按过别的键（Ctrl+C 里的 C）。松开 Ctrl 时
+	// 就不该"准备好等第二下"——否则 Ctrl+C 之后马上按 Ctrl 再按 V，
+	// 中间那次"松手"会被当成双击的前半，面板自己弹出来抢走 Ctrl+V。
+	dirty bool
 
 	outMu sync.Mutex
 	out   *bufio.Writer
@@ -90,9 +98,15 @@ func emit(event string) {
 	_ = out.Flush()
 }
 
+// isModifier 判断是不是"修饰键本身"。
+//
+// 必须把左右分开的那几个 VK（0xA0–0xA5）也列上：低级钩子送来的 lParam 里
+// 左 Shift 是 VK_LSHIFT 而不是通用的 VK_SHIFT，只认 0x10 的话 Ctrl+Shift
+// 会被当成"按了个普通键"，把双击状态机打脏。
 func isModifier(vk uint32) bool {
 	switch vk {
-	case vkShift, vkControl, vkMenu, vkLWin, vkRWin, vkLControl, vkRControl:
+	case vkShift, vkControl, vkMenu, vkLWin, vkRWin,
+		vkLShift, vkRShift, vkLControl, vkRControl, vkLMenu, vkRMenu:
 		return true
 	}
 	return false
@@ -104,22 +118,28 @@ func isCtrl(vk uint32) bool {
 
 // onKey 是双击 Ctrl 的状态机。
 //
-//	Ctrl↓ Ctrl↑            → armed（等待第二次）
-//	Ctrl↓（200ms 内）       → 触发
-//	中间按过任何非修饰键     → 作废，避免 Ctrl+C 被当成唤出
+//	Ctrl↓ Ctrl↑（期间没按别的键）  → armed（等待第二次）
+//	Ctrl↓（interval 内）           → 触发
+//	持有 Ctrl 时按过别的键（Ctrl+C）→ 松手不 arm，免得把 Ctrl+V 的前半算成唤出
+//	按过任何非修饰键                 → 已 arm 的作废
 func onKey(msg uint32, vk uint32) {
 	down := msg == wmKeyDown || msg == wmSysKeyDown
 	if !isCtrl(vk) {
 		if down && !isModifier(vk) {
 			armed = false
+			dirty = true
 		}
 		return
 	}
 	if !down {
 		lastCtrlUp = time.Now()
-		armed = true
+		// 干净地松开才算"准备好了第二下"。这一行就是 Ctrl+C 之后 Ctrl+V
+		// 不弹面板的原因：C 按下去的瞬间 dirty 就立起来，松 Ctrl 时被打回。
+		armed = !dirty
+		dirty = false
 		return
 	}
+	dirty = false // 新的一次按下，从干净状态开始算
 	if armed && time.Since(lastCtrlUp) <= interval {
 		armed = false
 		fire()

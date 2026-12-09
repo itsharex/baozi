@@ -103,9 +103,13 @@ Root: HKCU; \
   ValueType: none; ValueName: "Baozi"; Tasks: not taskautostart; Flags: deletevalue
 
 [Run]
-; 装完立即启动一次（不想启动取消勾选即可）
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; \
-  Flags: nowait postinstall skipifsilent
+; 顺序要紧：服务这条在前，启动主程序那条在后。
+;
+; 主程序一起来就会判定"索引服务装了没有/在不在跑"，而带 postinstall 的那条是
+; 在「完成」页才执行的（[Run] 里的普通条目全部跑完才轮到那一页）。两条反过来的话，
+; 面板先弹出来、服务还没装，用户第一眼看到的就是「未安装」，等几百毫秒才变——
+; 装完即启动的场景里，这几百毫秒正好就是用户会去看设置的那几秒。
+;
 ; 索引服务：提权装服务并立即启动。--install 对"服务已存在"是幂等的
 ; （更新 binPath 再 Start），所以升级覆盖安装也走这条。
 ; 不带 skipifsilent：静默安装时任务默认仍是勾选的，装出来的结果该和交互安装一致。
@@ -115,6 +119,9 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; \
 Filename: "{app}\baozi-index.exe"; \
   Parameters: "--install"; \
   StatusMsg: "正在安装索引服务…"; Tasks: taskindexservice; Flags: runhidden
+; 装完立即启动一次（不想启动取消勾选即可）
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; \
+  Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 ; 停索引服务 + 删用户数据目录（%LOCALAPPDATA%\Baozi）。
@@ -129,8 +136,14 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--uninstall"; \
 // baozi-index.exe.old），于是服务重启后跑的仍是旧版本 —— 现象就是
 // "服务在跑、索引也在更新，但新逻辑一个都没生效"。
 //
-// 收尾再核对一遍自启值：写失败（权限、被安全软件拦）时当场说一声，而不是
-// 等用户下次开机才发现没启动。
+// 收尾再核对一遍：索引服务真的注册了、真的跑起来了没有；自启值写得对不对。
+// 写失败（权限、被安全软件拦）时当场说一声，而不是等用户下次开机才发现。
+//
+// 服务的核对必须放在 ssDone：ssPostInstall 在 [Files] 装完就调用，而
+// `baozi-index.exe --install` 是 [Run] 里的条目，[Run] 要等安装过程结束后
+// 才执行（Inno 文档：after the program has been successfully installed,
+// but before the Setup program displays the final dialog）。放在 ssPostInstall
+// 里查，查的永远是上一版留下的服务——干净机器上必然误报"没装上"。
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
@@ -144,7 +157,7 @@ begin
       SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 
-  if (CurStep = ssPostInstall) and IsTaskSelected('taskindexservice') then
+  if (CurStep = ssDone) and IsTaskSelected('taskindexservice') then
   begin
     // --install 的输出被 runhidden 吞掉了，这里补一次"装上了没有"的核对：
     // 服务注册失败（安全软件拦、SCM 拒绝）时当场提示，而不是让用户以为
@@ -152,7 +165,14 @@ begin
     if (not Exec(ExpandConstant('{sys}\sc.exe'), 'query BaoziIndex', '',
         SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
       MsgBox('索引服务没装上。搜索会退回到主程序自己扫描：功能还在，' +
-        '只是每次开机要重扫一遍。', mbError, MB_OK);
+        '只是每次开机要重扫一遍。', mbError, MB_OK)
+    // 注册成功但没跑起来（启动失败、被杀软拦）：状态是 STOPPED 而不是 RUNNING。
+    else if (not Exec(ExpandConstant('{sys}\cmd.exe'),
+        '/c sc query BaoziIndex | find /i "RUNNING" >nul', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+      MsgBox('索引服务已经装上，但没有跑起来（可能被杀毒软件拦住了）。' + #13#10 +
+        '搜索仍然可用：主程序会自己扫描，只是每次开机要重扫一遍。' + #13#10 +
+        '可以稍后在 Baozi 设置 → 索引 → 启用快速索引 里重试。', mbInformation, MB_OK);
   end;
 
   if (CurStep = ssPostInstall) and IsTaskSelected('taskautostart') then

@@ -1,4 +1,4 @@
-# build.ps1 —— 本地构建，参数与 Release 工作流保持一致。
+﻿# build.ps1 —— 本地构建，参数与 Release 工作流保持一致。
 #
 # 为什么需要它：随手 `go build ./cmd/baozi` 出来的 exe 和发布版差两处：
 #   1. 没有 -H=windowsgui，PE 子系统是 Console（3）：启动会带一个控制台窗口，

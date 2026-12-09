@@ -57,6 +57,9 @@ const (
 	// fullRebuildMaxAge：兜底。增量路径万一漏记/错记，定期全量能把它纠正回来；
 	// 顺便重写 index.bin，把历史增量彻底清成一代。
 	fullRebuildMaxAge = 6 * time.Hour
+	// heartbeatInterval：多久问一次"要不要写心跳"。writeHeartbeat 自己按文件
+	// 修改时间限流（一分钟一次），这里比它密只是为了让首轮建索引期间也不会断档。
+	heartbeatInterval = 20 * time.Second
 )
 
 func main() {
@@ -419,6 +422,9 @@ func runIndexLoop(ctx context.Context) {
 
 	dataDir, _ := config.Dir()
 
+	// 心跳从"进程起来"开始写，而不是等"第一轮建完"才写（见 startHeartbeat）。
+	go startHeartbeat(ctx, dataDir)
+
 	// 首轮：建全量、落盘、同时拿到 FRN 映射（之后按 FRN 找条目全靠它）
 	live, base, err := rebuild(vols, cfg, dataDir, true)
 	if err != nil {
@@ -581,7 +587,6 @@ func runIndexLoop(ctx context.Context) {
 		// 每轮都喘一口：文件变化最多延迟这么久被看见，空闲时这里只是 sleep。
 		// 不放在别处——持续有变化时会变成忙转，CPU 反而更难看。
 		time.Sleep(readPollInterval)
-		writeHeartbeat(dataDir)
 
 		// 空闲就把工作集交回系统（"空闲"＝这一小段时间一条增量都没有）。
 		//
@@ -904,4 +909,27 @@ func writeHeartbeat(dataDir string) {
 		return // 一分钟写一次就够主进程判断了
 	}
 	_ = os.WriteFile(heartbeatPath(dataDir), []byte(now.Format(time.RFC3339Nano)), 0o644)
+}
+
+// startHeartbeat 让心跳从"进程起来"就开始跳，而不是等第一轮建完。
+//
+// 为什么要抢在建索引之前写一次：首轮是全量扫描（本机 222 万项约 21 秒，机械盘
+// 或大库要几分钟），这段时间主程序只看心跳，结论就是"服务没在跑"。用户装完
+// 立刻打开设置，看到的是「已安装但未运行」——明明服务好好的。心跳的意思就是
+// "我还活着"，那该在干活之前先打一声招呼。
+//
+// 只在事件循环里写也不行：重建/整理的那一轮可能连着几十分钟没有"轮末"。
+// 单独一个心跳节拍与索引活干多慢无关。它一直跑到 ctx 结束。
+func startHeartbeat(ctx context.Context, dataDir string) {
+	writeHeartbeat(dataDir)
+	beat := time.NewTicker(heartbeatInterval)
+	defer beat.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-beat.C:
+			writeHeartbeat(dataDir)
+		}
+	}
 }

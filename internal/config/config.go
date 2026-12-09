@@ -94,9 +94,14 @@ const (
 	// DefaultShadowPct 是缺省的投影强度（百分比），对应黑度 ≈ 0.34。
 	DefaultShadowPct = 57
 	// DefaultDoubleCtrlIntervalMs 是两次 Ctrl 按下的缺省最大间隔（毫秒）。
-	// 50ms 只认"真正连按两下"：间隔宽了，Ctrl+C 之后隔一会儿再按 Ctrl
-	// 会被误判成唤出。手速慢的用户可在设置里调宽。
-	DefaultDoubleCtrlIntervalMs = 50
+	// 200ms 是"手速正常的人连按两下"的跨度：50ms 那种只认真正的连击，实测
+	// 大半次数都打不开面板（用户第一反应是"双击 Ctrl 坏了"）。间隔再宽就要靠
+	// 状态机挡住 Ctrl+C→Ctrl+V 这类误判，见 baozi-hook 的 onKey。
+	DefaultDoubleCtrlIntervalMs = 200
+	// legacyDoubleCtrlIntervalMs 是上一版的默认值（也是当时设置里的最小值）。
+	// 读配置时把它当成"从没调过"，升到新默认——这个值几乎打不开面板，不会有人
+	// 特意去选；新设置的下限已经抬到 100ms，所以 50 只可能来自旧配置。
+	legacyDoubleCtrlIntervalMs = 50
 )
 
 // PanelRadius 返回生效的圆角半径（DIP）；关掉返回 0，也就是直角。
@@ -558,7 +563,8 @@ func Save(cfg *Config, path string) error {
 }
 
 func (c *Config) normalize() {
-	if c.Hotkey.DoubleCtrlIntervalMs <= 0 {
+	if c.Hotkey.DoubleCtrlIntervalMs <= 0 ||
+		c.Hotkey.DoubleCtrlIntervalMs == legacyDoubleCtrlIntervalMs {
 		c.Hotkey.DoubleCtrlIntervalMs = DefaultDoubleCtrlIntervalMs
 	}
 	if c.Search.MaxResults <= 0 {

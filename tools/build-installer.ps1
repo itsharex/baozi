@@ -77,7 +77,11 @@ function Find-Iscc {
     return $null
 }
 
-$Isc = Find-Iscc
+$Isc = @(Find-Iscc) | Where-Object { $_ } | Select-Object -First 1
+# 注册表里的 InstallLocation 可能带尾随空格/反斜杠，Find-Iscc 拼出来的路径就跟着带上。
+# 带尾随空格的路径用 & 调用时 PowerShell 不报错也不执行，$LASTEXITCODE 还是空的——
+# 现场就是"编译失败（退出码 ）"这种没头没尾的话。
+if ($Isc) { $Isc = "$Isc".Trim() }
 if (-not $Isc) {
     throw @"
 找不到 Inno Setup 6 的 ISCC.exe。
