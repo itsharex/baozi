@@ -157,7 +157,7 @@ begin
       SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 
-  if (CurStep = ssDone) and IsTaskSelected('taskindexservice') then
+  if (CurStep = ssDone) and WizardIsTaskSelected('taskindexservice') then
   begin
     // --install 的输出被 runhidden 吞掉了，这里补一次"装上了没有"的核对：
     // 服务注册失败（安全软件拦、SCM 拒绝）时当场提示，而不是让用户以为
@@ -175,7 +175,7 @@ begin
         '可以稍后在 Baozi 设置 → 索引 → 启用快速索引 里重试。', mbInformation, MB_OK);
   end;
 
-  if (CurStep = ssPostInstall) and IsTaskSelected('taskautostart') then
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('taskautostart') then
   begin
     Want := '"' + ExpandConstant('{app}\{#MyAppExeName}') + '" --mygo-opened-at-login';
     if not RegQueryStringValue(HKCU,
