@@ -1,4 +1,4 @@
-# 把 .patched-mygo 相对上游 v0.8.1 的改动，导出成一份能直接 git apply 的 patch。
+﻿# 把 .patched-mygo 相对上游 v0.8.1 的改动，导出成一份能直接 git apply 的 patch。
 #
 # 为什么要有这个文件：仓库里那份 .patched-mygo 是整棵 mygo 的副本，光看它
 # 不知道相对上游到底改了哪几行。这个脚本每次把差异重新算一遍，输出到
@@ -20,7 +20,7 @@ $patched = Join-Path $root '.patched-mygo'
 $upstream = Join-Path (go env GOMODCACHE) "github.com\egoist\mygo@$Version"
 if (-not (Test-Path -LiteralPath $upstream)) { throw "上游源码不在模块缓存里：$upstream" }
 
-# 补丁涉及的十一个文件。加文件要同时改这里，否则 -Verify 会报"还有差异没进 patch"。
+# 补丁涉及的十二个文件。加文件要同时改这里，否则 -Verify 会报"还有差异没进 patch"。
 $files = @(
   'content.go',
   'internal/gpu/d3d11/d3d11.go',
@@ -30,6 +30,7 @@ $files = @(
   'ui/frame.go',
   'ui/headless.go',
   'ui/runtime.go',
+  'ui/scroll.go',
   'ui/services.go',
   'ui/widgets.go',
   'ui/window.go'
@@ -78,7 +79,7 @@ $header = @"
 # 应用方式（在 mygo 源码根目录）：
 #   git apply -p1 patches/mygo-$Version.patch
 #
-# 十条改动解决的问题见 docs/architecture.md 的「mygo 补丁」一节。
+# 这些改动解决的问题见 docs/architecture.md 的「mygo 补丁」一节。
 
 "@
 $outPath = Join-Path $root $Out

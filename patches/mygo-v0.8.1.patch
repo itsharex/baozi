@@ -4,7 +4,7 @@
 # 应用方式（在 mygo 源码根目录）：
 #   git apply -p1 patches/mygo-v0.8.1.patch
 #
-# 十条改动解决的问题见 docs/architecture.md 的「mygo 补丁」一节。
+# 这些改动解决的问题见 docs/architecture.md 的「mygo 补丁」一节。
 diff --git a/content.go b/content.go
 index 537ff48..7e33153 100644
 --- a/content.go
@@ -424,6 +424,52 @@ index 62ec3bd..9b7ea32 100644
  	// post runs fn on the main thread soon; it is safe from any goroutine.
  	post(fn func())
  	openURL(url string, done func(error))
+diff --git a/ui/scroll.go b/ui/scroll.go
+index 7d8853e..3b94bac 100644
+--- a/ui/scroll.go
++++ b/ui/scroll.go
+@@ -16,6 +16,10 @@ type ScrollState struct {
+ 	MaxX, MaxY float32
+ 
+ 	glide *scrollGlide
++	// reveal is whether a smooth ScrollIntoView (or the notches of a wheel)
++	// last moved the container: the frame that laid it out sets it, as it
++	// takes the container's own state, where that glide lives.
++	reveal bool
+ }
+ 
+ // scrollGlide is a ScrollTo on its way: to x and y, as a says.
+@@ -52,6 +56,14 @@ func (s *ScrollState) ScrollTo(x, y float32, a Animation) {
+ // Scrolling reports whether a ScrollTo is on its way.
+ func (s *ScrollState) Scrolling() bool { return s.glide != nil }
+ 
++// SmoothScrolling reports whether a scroll container glides as a smooth
++// ScrollIntoView asked, or as the notches of a wheel: Scrolling tells of
++// a ScrollTo only, which a smooth ScrollIntoView does not set.
++//
++//	// Follow the section under the top of a page, but not while it glides.
++//	if !app.track.SmoothScrolling() { app.followScroll() }
++func (s *ScrollState) SmoothScrolling() bool { return s.reveal }
++
+ // TrackScroll keeps the scrolling of a scroll container (Scroll,
+ // ScrollHorizontal, ScrollBoth, List) in *s: the container shows its
+ // content from s.X and s.Y, and writes there as the user scrolls it. The
+@@ -167,8 +179,13 @@ type revealAsk struct {
+ func (e *node) adoptScroll() bool {
+ 	st, t := e.st, e.track
+ 	st.track = t
+-	if t != nil && t.glide != nil {
+-		e.glide(t)
++	if t != nil {
++		// A smooth ScrollIntoView glides the container from its own state,
++		// where the app cannot see it: report it in the ScrollState.
++		t.reveal = st.wheel != nil && st.wheel.reveal
++		if t.glide != nil {
++			e.glide(t)
++		}
+ 	}
+ 	if t == nil || t.X == float32(st.scrollX) && t.Y == float32(st.scrollY) {
+ 		return false
 diff --git a/ui/services.go b/ui/services.go
 index 2e50161..66bac41 100644
 --- a/ui/services.go

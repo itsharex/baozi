@@ -118,10 +118,22 @@ type settingsWindow struct {
 	// 平滑，而且滚动量由真实排版算出来，点同一项每次都停在同一处。
 	// 右栏手动滚 → syncNavToScroll 反过来把左栏选中项跟过去（scroll spy）。
 	// navFromSpy 标明这次选中项是"跟着滚动变的"，不能反过来再触发一次跳转。
-	// spyY 记上次看到右栏滚到哪儿：只有滚动位置真的变了才反推左栏 ——
-	// 否则"点了导航但内容不用滚"时，左栏会被立刻改回去。
 	navFromSpy bool
+	//
+	// navTarget / navDeadline 是"点了左栏、右栏正滚过去"这档事：在这场平滑滚动
+	// 停稳之前，scroll spy 一帧都不许插手。ScrollIntoView 的平滑滚动走的是框架的
+	// wheel 动画，ScrollState.Scrolling() 看不见它（为此框架补了 SmoothScrolling）——
+	// 不自己上锁的话，滚动经过的每一段都会被阅读线选中一遍，左栏高亮就像踩着
+	// 台阶咯噔咯噔走一趟。navDeadline 是兜底：目标一直露不出头时到点放行。
+	// navStill 数右栏连续几帧没动：两次才算真停下（跳转起步会有一两帧空窗）。
+	navTarget   int
+	navDeadline time.Time
+	navStill    int
+	// spyY 记上次看到右栏滚到哪儿；spyDirty 记"位置动过、还没按结果判定过"。
+	// 只有滚动停下来（Y 两帧不变）才反推一次左栏：滚动途中逐帧改选中项，跨越
+	// 好几段时高亮会一段一段跳，滚得越快越难看。
 	spyY       float32
+	spyDirty   bool
 	track      ui.ScrollState
 	anchors    map[int]float32
 	sectionEls []ui.Element
@@ -135,6 +147,7 @@ func newSettingsWindow(a *application) *settingsWindow {
 	// navJump 用 -1 起，表示"这帧别动"。
 	s.navPrev = secHotkey
 	s.navJump = -1
+	s.navTarget = -1
 	s.navList.Selected = &s.navSel
 	s.win = mygo.NewWindow(mygo.WindowOptions{
 		Title: "Baozi 设置",
@@ -326,6 +339,10 @@ func (s *settingsWindow) view(c *ui.Context) {
 	if s.navSel != s.navPrev {
 		if !s.navFromSpy {
 			s.navJump = s.navSel
+			// 上锁：右栏滚到目标卡片露头之前，scroll spy 一律闭嘴。
+			s.navTarget = s.navSel
+			s.navStill = 0
+			s.navDeadline = time.Now().Add(settingsNavLock)
 		}
 		s.navFromSpy = false
 		s.navPrev = s.navSel
@@ -454,7 +471,7 @@ func (s *settingsWindow) sectionsColumn(c *ui.Context, t *ui.Theme) {
 		// 否则会把用户刚点的项按当前位置改回去。
 		return
 	}
-	s.syncNavToScroll()
+	s.syncNavToScroll(scroll)
 }
 
 // measureAnchors 记下每一段卡片在"滚动内容坐标系"里的位置。
@@ -475,18 +492,54 @@ func (s *settingsWindow) measureAnchors(scroll ui.Element) {
 	}
 }
 
+// settingsNavLock 是"点了左栏"这场跳转的兜底期限：目标卡片一直不肯露面
+// （布局异常、内容还没量出来）时到点就放行，别让 scroll spy 永久失灵。
+const settingsNavLock = 700 * time.Millisecond
+
 // syncNavToScroll 让左栏跟着右栏走：右栏滚到哪一段，左栏就选哪一项。
 //
 // 判定用一条"阅读线"—— 视口顶往下 navSpyLine 处落在哪张卡片里，就算哪一段；
 // 滚到底时最后一段必然在眼前，直接选它（否则内容不够长的那一项永远选不上）。
 //
-// 两处克制：滚动位置没变就不插手（点了导航但内容不用滚时，别把选中项改回去）；
-// 跳转动画进行中也不插手（那段时间该由用户点的目标说了算）。
-func (s *settingsWindow) syncNavToScroll() {
-	if s.track.Scrolling() || s.track.Y == s.spyY {
+// 三处克制：
+//  1. 点了左栏、右栏正在滚过去的这段时间（navTarget >= 0），spy 一律不插手。
+//     ScrollIntoView 的平滑滚动走的是框架的 wheel 动画，track.Scrolling() 看不见它，
+//     所以自己上锁 —— 否则阅读线会依次碾过中间每一段，高亮就"咯噔咯噔"走一遍。
+//  2. 滚动途中不判定，只记位置（spyDirty）：等它停下再按最终位置反推一次。
+//  3. 位置没变且没动过，什么都不做 —— "点了导航但内容不用滚"时左栏不能被改回去。
+func (s *settingsWindow) syncNavToScroll(scroll ui.Element) {
+	if s.navTarget >= 0 {
+		// 点了左栏：锁到这场平滑滚动真的走完为止。
+		if s.track.SmoothScrolling() {
+			s.spyY, s.navStill = s.track.Y, 0
+			return
+		}
+		if s.track.Y != s.spyY {
+			s.spyY, s.navStill = s.track.Y, 0
+			return
+		}
+		// 两帧不动才算停：ScrollIntoView 是帧末才把滚动交给框架的，
+		// 起步前会有一两帧 Y 没变，这时候别急着解锁。
+		if s.navStill++; s.navStill < 2 {
+			return
+		}
+		if s.targetVisible(scroll) || !time.Now().Before(s.navDeadline) {
+			// 停下了，目标也在视口里：解锁。这一帧不反推 ——
+			// ScrollNearest 是贴边对齐，阅读线往往还压在上一段上。
+			s.navTarget = -1
+			s.spyDirty = false
+		}
 		return
 	}
-	s.spyY = s.track.Y
+	if s.track.Y != s.spyY {
+		// 还在滚（滚轮、拖滚动条、惯性都算）：先不动高亮，等它停。
+		s.spyY, s.spyDirty = s.track.Y, true
+		return
+	}
+	if !s.spyDirty {
+		return
+	}
+	s.spyDirty = false
 	const navSpyLine = 72
 	line := s.track.Y + navSpyLine
 	best := -1
@@ -511,6 +564,19 @@ func (s *settingsWindow) syncNavToScroll() {
 	if s.win != nil {
 		s.win.Update(func() {})
 	}
+}
+
+// targetVisible 报告用户点的那一段卡片是否已经和右栏视口相交 —— 也就是
+// ScrollIntoView 这场平滑滚动到位了没有。
+func (s *settingsWindow) targetVisible(scroll ui.Element) bool {
+	if s.navTarget < 0 || s.navTarget >= len(s.sectionEls) {
+		return false
+	}
+	b, v := s.sectionEls[s.navTarget].Bounds(), scroll.Bounds()
+	if b.H <= 0 || v.H <= 0 {
+		return false
+	}
+	return b.Y < v.Y+v.H && b.Y+b.H > v.Y
 }
 
 // section 把一段设置装进一张白色圆角卡片（标题 + 说明 + 内容），并把卡片

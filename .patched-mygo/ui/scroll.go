@@ -16,6 +16,10 @@ type ScrollState struct {
 	MaxX, MaxY float32
 
 	glide *scrollGlide
+	// reveal is whether a smooth ScrollIntoView (or the notches of a wheel)
+	// last moved the container: the frame that laid it out sets it, as it
+	// takes the container's own state, where that glide lives.
+	reveal bool
 }
 
 // scrollGlide is a ScrollTo on its way: to x and y, as a says.
@@ -51,6 +55,14 @@ func (s *ScrollState) ScrollTo(x, y float32, a Animation) {
 
 // Scrolling reports whether a ScrollTo is on its way.
 func (s *ScrollState) Scrolling() bool { return s.glide != nil }
+
+// SmoothScrolling reports whether a scroll container glides as a smooth
+// ScrollIntoView asked, or as the notches of a wheel: Scrolling tells of
+// a ScrollTo only, which a smooth ScrollIntoView does not set.
+//
+//	// Follow the section under the top of a page, but not while it glides.
+//	if !app.track.SmoothScrolling() { app.followScroll() }
+func (s *ScrollState) SmoothScrolling() bool { return s.reveal }
 
 // TrackScroll keeps the scrolling of a scroll container (Scroll,
 // ScrollHorizontal, ScrollBoth, List) in *s: the container shows its
@@ -167,8 +179,13 @@ type revealAsk struct {
 func (e *node) adoptScroll() bool {
 	st, t := e.st, e.track
 	st.track = t
-	if t != nil && t.glide != nil {
-		e.glide(t)
+	if t != nil {
+		// A smooth ScrollIntoView glides the container from its own state,
+		// where the app cannot see it: report it in the ScrollState.
+		t.reveal = st.wheel != nil && st.wheel.reveal
+		if t.glide != nil {
+			e.glide(t)
+		}
 	}
 	if t == nil || t.X == float32(st.scrollX) && t.Y == float32(st.scrollY) {
 		return false
